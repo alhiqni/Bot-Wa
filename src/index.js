@@ -1,0 +1,1530 @@
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, Browsers, fetchLatestBaileysVersion, downloadMediaMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
+import qrcode from 'qrcode-terminal';
+import fs from 'fs';
+import { createHash } from 'crypto';
+import { status, startStatusServer } from './status.js';
+import { geminiEnabled, interpretText, readReceipt, transcribeVoice } from './gemini.js';
+
+// Load .env (KEY=value per line) without extra dependencies
+try {
+  for (const line of fs.readFileSync(new URL('../.env', import.meta.url), 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+    if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  }
+} catch { /* no .env: Gemini stays off */ }
+status.gemini = geminiEnabled();
+import {
+  initDb,
+  createPocket,
+  getPocketByName,
+  getPocketById,
+  getAllPockets,
+  updatePocketBalance,
+  addTransaction,
+  addExpense,
+  addIncome,
+  addTransfer,
+  addAdjustment,
+  getTransactionById,
+  getRecentTransactions,
+  getMonthlySummary,
+  getTodaySummary,
+  deleteTransaction,
+  getTransactionsByRange,
+  getSetting,
+  setSetting,
+  setBudget,
+  deleteBudget,
+  getBudgets,
+  getExpenseByCategory,
+  touchChat,
+  getChats
+} from './database.js';
+import { parseMessage, parseCommand, parseAmount, detectCategory } from './parser.js';
+import { extractTextFromImage, parseStrukText, parseIndonesianStruk } from './ocr.js';
+import dayjs from 'dayjs';
+
+// Inisialisasi database
+await initDb();
+startStatusServer();
+
+// Format currency IDR
+const formatRupiah = (amount) => {
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    minimumFractionDigits: 0
+  }).format(amount);
+};
+
+// Format number without currency symbol
+const formatNumber = (amount) => {
+  return new Intl.NumberFormat('id-ID').format(amount);
+};
+
+// User session state for confirmation flow
+const userSessions = new Map();
+
+// Help message
+const helpMessage = `
+Halo! 👋 Aku asisten keuanganmu. Cukup chat seperti ngobrol biasa:
+
+*💸 Catat pengeluaran*
+• _makan siang 25rb_
+• _kopi 18k gopay_
+• _makan 20k, parkir 5k cash_ (sekaligus)
+• Kirim *foto struk* atau *voice note* juga bisa 📷🎤
+
+*💵 Pemasukan & transfer*
+• _terima 5jt ke bri dari gaji_
+• _transfer bri ke gopay 200rb_
+
+*📊 Lihat kondisi*
+• _saldo_ · _saldo cash_
+• _hari_ (hari ini) · _rekap_ · _rekap nov 2026_
+• _budget_ · _budget makan 1.5jt_
+
+*✏️ Kalau salah*
+• _undo_ (batalkan catatan terakhir)
+• _koreksi_ (pilih transaksi untuk diubah)
+• _hapus_ · _hapus 12_
+• _koreksi saldo cash 480rb_
+• _batal_ (keluar dari pertanyaan bot)
+
+*💳 Pocket*: _setup pocket cash 500rb_
+
+Angka: 50000 · 50rb · 50k · 1.5jt · 50.000
+`;
+
+const categoryLabels = {
+  makanan: '🍽 Makanan',
+  transport: '🚌 Transport',
+  belanja: '🛍 Belanja',
+  tagihan: '📄 Tagihan',
+  kesehatan: '🏥 Kesehatan',
+  hiburan: '🎮 Hiburan',
+  pendidikan: '📚 Pendidikan',
+  lain: '📦 Lainnya'
+};
+
+const sumberLabels = {
+  gaji: '💼 Gaji',
+  bonus: '🎁 Bonus',
+  jualan: '🛒 Jualan',
+  hadiah: '🎊 Hadiah',
+  investasi: '📈 Investasi',
+  pengembalian: '🔄 Pengembalian',
+  lain: '📦 Lainnya'
+};
+
+const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, mei: 4, may: 4, jun: 5, jul: 6, agu: 7, agt: 7, aug: 7, sep: 8, okt: 9, oct: 9, nov: 10, des: 11, dec: 11 };
+
+// "" -> this month, "nov" / "november 2026" / "11 2026" -> that month, unreadable -> null
+const parseMonthArg = (args = '') => {
+  const words = args.toLowerCase().replace(/bulan|ini/g, '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return dayjs();
+  const m = /^\d{1,2}$/.test(words[0]) ? Number(words[0]) - 1 : MONTHS[words[0].slice(0, 3)];
+  if (m === undefined || m < 0 || m > 11) return null;
+  const year = words[1] && /^\d{4}$/.test(words[1]) ? Number(words[1]) : dayjs().year();
+  return dayjs(new Date(year, m, 1));
+};
+
+const SESSION_TIMEOUT_MS = 5 * 60 * 1000;
+const CANCEL_WORDS = ['batal', 'cancel', 'tidak', 'no', 'gak', 'nggak', 'ga', 'stop'];
+const YES_WORDS = ['ya', 'yes', 'oke', 'ok', 'y', 'iya', 'yoi', 'gas'];
+
+// Get user session (a flow left hanging for 5 minutes starts over)
+const getSession = (userId) => {
+  const existing = userSessions.get(userId);
+  if (!existing || Date.now() - existing.lastActive > SESSION_TIMEOUT_MS) {
+    userSessions.set(userId, { step: 'idle', data: {}, lastActive: Date.now() });
+  }
+  const session = userSessions.get(userId);
+  session.lastActive = Date.now();
+  return session;
+};
+
+// Run a confirmed action. Edits save the new transaction first, then remove the old one.
+// Returns the ids of the transactions it created (for undo).
+const executeAction = async (action, data) => {
+  let ids = [];
+  switch (action) {
+    case 'expense': ids = [(await addExpense(data.note, data.amount, data.category, data.pocketId)).id]; break;
+    case 'income': ids = [(await addIncome(data.note, data.amount, data.sumber, data.pocketId)).id]; break;
+    case 'transfer': ids = [(await addTransfer(data.note, data.amount, data.fromPocketId, data.toPocketId)).out.id]; break;
+    case 'adjustment': ids = [(await addAdjustment(data.note || '', data.amount, data.pocketId)).id]; break;
+    case 'setup_pocket': await createPocket(data.name, data.balance); break;
+    case 'delete': await deleteTransaction(data.id); break;
+    case 'batch':
+      for (const item of data.items) ids.push(...await executeAction(item.type, item));
+      break;
+    default: throw new Error(`Unknown action: ${action}`);
+  }
+  if (data.replaceId) await deleteTransaction(data.replaceId);
+  return ids;
+};
+
+// Short rupiah for chatty replies: 25000 -> "25rb", 1500000 -> "1,5jt"
+const short = (n) => {
+  const a = Math.abs(n), sign = n < 0 ? '-' : '';
+  if (a >= 1e6) return `${sign}${(a / 1e6).toLocaleString('id-ID', { maximumFractionDigits: 2 })}jt`;
+  if (a >= 1e3) return `${sign}${(a / 1e3).toLocaleString('id-ID', { maximumFractionDigits: 1 })}rb`;
+  return `${sign}${a}`;
+};
+
+const pick = (list) => list[Math.floor(Math.random() * list.length)];
+const bar = (pct, width = 10) => '█'.repeat(Math.min(width, Math.round(pct / 100 * width))) + '░'.repeat(Math.max(0, width - Math.round(pct / 100 * width)));
+
+const categoryEmoji = { makanan: '🍽', transport: '🛵', belanja: '🛍', tagihan: '🧾', kesehatan: '💊', hiburan: '🎬', pendidikan: '📚', lain: '📦' };
+
+// Last saved transaction ids per chat, for "undo"
+const lastSaved = new Map();
+const remember = async (from, ids, pocketName) => {
+  lastSaved.set(from, ids);
+  if (pocketName) await setSetting('last_pocket', pocketName);
+};
+
+// React to the user's message (✅, 🤔, ...)
+const react = async (sock, session, emoji) => {
+  if (!session?.msgKey) return;
+  try { await sock.sendMessage(session.msgKey.remoteJid, { react: { text: emoji, key: session.msgKey } }); } catch { /* reactions are decoration */ }
+};
+
+// WhatsApp polls work as tap-to-answer buttons on normal accounts. A vote is fed back as if the user typed the option.
+const polls = new Map();
+const sendPoll = async (sock, jid, name, values) => {
+  try {
+    const unique = [...new Set(values)].slice(0, 12);
+    if (unique.length < 2) return;
+    const sent = await sock.sendMessage(jid, { poll: { name, values: unique, selectableCount: 1 } });
+    polls.set(sent.key.id, sent.message);
+    if (polls.size > 200) polls.delete(polls.keys().next().value);
+  } catch (error) {
+    console.error('Poll gagal dikirim:', error.message);
+  }
+};
+
+// Budget line shown after an expense: "📊 Budget makanan 320rb/1,5jt (21%)"
+const budgetLine = async (category) => {
+  const budget = (await getBudgets()).find(b => b.category === category);
+  if (!budget) return '';
+  const spent = (await getExpenseByCategory(dayjs().startOf('month').format('YYYY-MM-DD'), dayjs().endOf('month').format('YYYY-MM-DD')))
+    .find(c => c.category === category)?.total || 0;
+  const pct = Math.round(spent / budget.amount * 100);
+  const warn = pct >= 100 ? ' 🚨 *Budget habis!*' : pct >= 80 ? ' ⚠️ Hampir habis' : '';
+  return `\n📊 Budget ${category} ${short(spent)}/${short(budget.amount)} (${pct}%)${warn}`;
+};
+
+// Save an expense/income right away (no "ya" needed) and offer undo
+const quickSave = async (sock, from, session, action, data, pocket) => {
+  const ids = await executeAction(action, data);
+  const fresh = await getPocketById(pocket.id);
+  await remember(from, ids, pocket.name);
+  clearSession(from);
+
+  let response;
+  if (action === 'expense') {
+    const emoji = categoryEmoji[data.category] || '💸';
+    response = pick([
+      `${emoji} Siap, *${data.note}* ${short(data.amount)} dicatat dari ${pocket.name.toUpperCase()}.`,
+      `${emoji} Noted! *${data.note}* ${short(data.amount)} (${pocket.name.toUpperCase()}).`,
+      `${emoji} Oke, *${data.note}* ${short(data.amount)} udah masuk catatan.`
+    ]);
+    response += `\n💳 Sisa ${pocket.name.toUpperCase()}: ${formatRupiah(fresh.balance)}`;
+    response += await budgetLine(data.category);
+  } else {
+    response = pick([
+      `💰 Asik, ada pemasukan ${short(data.amount)} ke ${pocket.name.toUpperCase()}!`,
+      `💰 Mantap, ${short(data.amount)} masuk ke ${pocket.name.toUpperCase()}.`
+    ]);
+    response += `\n💳 Saldo ${pocket.name.toUpperCase()} sekarang ${formatRupiah(fresh.balance)}`;
+  }
+  if (data.autoPocket) response += `\n_(pakai pocket terakhir: ${pocket.name.toUpperCase()}, sebut pocket lain kalau beda)_`;
+  response += `\n\nSalah? Balas *undo* ↩️`;
+
+  await react(sock, session, '✅');
+  await sock.sendMessage(from, { text: response });
+};
+
+// Clear user session
+const clearSession = (userId) => {
+  userSessions.delete(userId);
+};
+
+// Format pocket list for display
+const formatPocketList = (pockets) => {
+  return pockets.map(p => `• ${p.name.toUpperCase()}: ${formatRupiah(p.balance)}`).join('\n');
+};
+
+// Handle confirmation flow
+const handleConfirmation = async (sock, from, userId, body, session) => {
+  const text = body.toLowerCase().trim();
+
+  // Handle "create pocket + confirm" steps (when user says "ya 500000")
+  if (session.step === 'create_pocket_expense' || session.step === 'create_pocket_income') {
+    const match = text.match(/^ya\s+(\d+(?:\.\d+)?)\s*(rb|k|jt)?$/i);
+    if (match) {
+      const num = parseFloat(match[1]);
+      const unit = match[2] || '';
+      let amount = num;
+      if (unit === 'rb' || unit === 'k') amount *= 1000;
+      if (unit === 'jt') amount *= 1000000;
+
+      const { action, data } = session;
+      const pocket = await createPocket(data.pocket, amount);
+
+      // Update data with new pocketId
+      data.pocketId = pocket.id;
+      session.step = 'confirm';
+
+      // Execute the action directly (no second confirmation needed)
+      try {
+        await remember(from, await executeAction(action, data), pocket.name);
+        clearSession(userId);
+        await react(sock, session, '✅');
+        const updated = await getPocketById(pocket.id);
+        pocket.balance = updated?.balance ?? pocket.balance;
+
+        // Format success response
+        let response = '✅ *Tersimpan!*\n\n';
+        response += `💳 Pocket ${pocket.name.toUpperCase()} dibuat (${formatRupiah(amount)})\n\n`;
+
+        if (action === 'expense') {
+          response += `💸 ${data.note} - ${formatRupiah(data.amount)}\n`;
+          response += `📂 Kategori: ${categoryLabels[data.category] || data.category}\n`;
+          response += `💳 Dari: ${pocket.name.toUpperCase()} (${formatRupiah(pocket.balance)})\n`;
+        } else if (action === 'income') {
+          response += `💰 ${data.note} - ${formatRupiah(data.amount)}\n`;
+          response += `📂 Sumber: ${sumberLabels[data.sumber] || data.sumber}\n`;
+          response += `💳 Ke: ${pocket.name.toUpperCase()} (${formatRupiah(pocket.balance)})\n`;
+        }
+
+        await sock.sendMessage(from, { text: response });
+
+      } catch (error) {
+        console.error('Error executing action:', error);
+        await sock.sendMessage(from, { text: '❌ Gagal menyimpan. Silakan coba lagi.' });
+        clearSession(userId);
+      }
+      return;
+    } else if (text === 'ya') {
+      // User said "ya" but didn't specify amount - ask for amount
+      await sock.sendMessage(from, {
+        text: '❓ Berapa saldo awal pocket ini?\nContoh: *ya 500000* atau *ya 100rb*'
+      });
+      return;
+    } else if (!CANCEL_WORDS.includes(text)) {
+      await sock.sendMessage(from, { text: '❓ Balas *ya 500000* (isi saldo awalnya), atau *batal*.' });
+      return;
+    }
+  }
+
+  if (YES_WORDS.includes(text)) {
+    // Execute confirmed action
+    const { action, data } = session;
+
+    try {
+      const ids = await executeAction(action, data);
+      if (ids.length) await remember(from, ids);
+      clearSession(userId);
+      await react(sock, session, action === 'delete' ? '🗑' : '✅');
+
+      // Format success response
+      let response = action === 'delete' ? '' : '✅ *Tersimpan!*\n\n';
+
+      if (action === 'expense') {
+        const pocket = await getPocketById(data.pocketId);
+        response += `💸 ${data.note} - ${formatRupiah(data.amount)}\n`;
+        response += `📂 Kategori: ${categoryLabels[data.category] || data.category}\n`;
+        response += `💳 Dari: ${pocket?.name?.toUpperCase() || 'Unknown'} (${formatRupiah(pocket?.balance || 0)})\n`;
+      } else if (action === 'income') {
+        const pocket = await getPocketById(data.pocketId);
+        response += `💰 ${data.note} - ${formatRupiah(data.amount)}\n`;
+        response += `📂 Sumber: ${sumberLabels[data.sumber] || data.sumber}\n`;
+        response += `💳 Ke: ${pocket?.name?.toUpperCase() || 'Unknown'} (${formatRupiah(pocket?.balance || 0)})\n`;
+      } else if (action === 'transfer') {
+        const fromPocket = await getPocketById(data.fromPocketId);
+        const toPocket = await getPocketById(data.toPocketId);
+        response += `🔄 Transfer ${formatRupiah(data.amount)}\n`;
+        response += `📤 ${fromPocket?.name?.toUpperCase()}: ${formatRupiah(fromPocket?.balance || 0)}\n`;
+        response += `📥 ${toPocket?.name?.toUpperCase()}: ${formatRupiah(toPocket?.balance || 0)}\n`;
+      } else if (action === 'adjustment') {
+        const pocket = await getPocketById(data.pocketId);
+        response += `✏️ Koreksi saldo ${pocket?.name?.toUpperCase()}\n`;
+        response += `💰 Saldo baru: ${formatRupiah(pocket?.balance || 0)}\n`;
+      } else if (action === 'setup_pocket') {
+        response += `💳 Pocket ${data.name.toUpperCase()} dibuat\n`;
+        response += `💰 Saldo awal: ${formatRupiah(data.balance)}\n`;
+      } else if (action === 'delete') {
+        response += `🗑 Oke, transaksinya sudah dihapus. Saldo dikembalikan.\n`;
+      } else if (action === 'batch') {
+        data.items.forEach(item => {
+          const icon = item.type === 'income' ? '💰' : '💸';
+          response += `${icon} ${item.note} - ${formatRupiah(item.amount)} (${item.pocketName.toUpperCase()})\n`;
+        });
+      }
+
+      await sock.sendMessage(from, { text: response });
+
+    } catch (error) {
+      console.error('Error executing action:', error);
+      await sock.sendMessage(from, { text: '❌ Gagal menyimpan. Silakan coba lagi.' });
+      clearSession(userId);
+    }
+
+  } else if (CANCEL_WORDS.includes(text)) {
+    clearSession(userId);
+    await sock.sendMessage(from, { text: '❌ Dibatalkan.' });
+  } else {
+    await sock.sendMessage(from, {
+      text: '❓ Balas *ya* untuk konfirmasi, *batal* untuk batal.'
+    });
+  }
+};
+
+// Handle koreksi flow (edit/delete transaction)
+const handleKoreksiFlow = async (sock, from, userId, body, session) => {
+  const text = body.toLowerCase().trim();
+
+  if (session.step === 'select') {
+    // User selects transaction number
+    const num = parseInt(text);
+    if (isNaN(num) || num < 1 || num > session.transactions.length) {
+      await sock.sendMessage(from, { text: '❌ Nomor tidak valid. Pilih 1-' + session.transactions.length });
+      return;
+    }
+
+    const tx = session.transactions[num - 1];
+    session.step = 'edit';
+    session.data = { transaction: tx };
+
+    let response = `✏️ *Edit Transaksi #${num}*\n\n`;
+    response += `📝 ${tx.note}\n`;
+    response += `💰 ${formatRupiah(Math.abs(tx.amount))} (${tx.type})\n`;
+    response += `💳 ${tx.pocket_name?.toUpperCase()}\n`;
+    if (tx.category) response += `📂 ${categoryLabels[tx.category] || tx.category}\n`;
+    if (tx.sumber) response += `📂 ${sumberLabels[tx.sumber] || tx.sumber}\n`;
+    if (tx.pocket_to_name) response += `🔄 Ke: ${tx.pocket_to_name.toUpperCase()}\n`;
+    response += `\nKirim format baru (contoh: *makan 25k dari bri*)\nAtau *hapus* untuk delete`;
+
+    await sock.sendMessage(from, { text: response });
+
+  } else if (session.step === 'edit') {
+    if (text === 'hapus' || text === 'delete') {
+      await deleteTransaction(session.data.transaction.id);
+      clearSession(userId);
+      await sock.sendMessage(from, { text: '✅ Transaksi dihapus.' });
+      return;
+    }
+
+    // Parse new format
+    const pockets = await getAllPockets();
+    const pocketNames = pockets.map(p => p.name);
+    const parsed = parseMessage(body, pocketNames);
+
+    if (!parsed || Array.isArray(parsed) || !['expense', 'income'].includes(parsed.type)) {
+      await sock.sendMessage(from, { text: '❌ Format tidak dikenali. Contoh: *makan 25k dari bri*, *hapus*, atau *batal*' });
+      return;
+    }
+
+    // Old transaction is only removed after the new one is confirmed and saved
+    const old = session.data.transaction;
+    session.step = 'confirm';
+    session.action = parsed.type;
+    session.data = { ...parsed, pocket: parsed.pocket || old.pocket_name, replaceId: old.id };
+
+    // Show confirmation
+    await showConfirmation(sock, from, session);
+  }
+};
+
+// Show confirmation message
+const showConfirmation = async (sock, from, session) => {
+  const { action, data } = session;
+  let response = '📝 *Konfirmasi:*\n\n';
+
+  if (action === 'expense') {
+    const pocket = await getPocketByName(data.pocket);
+
+    // Pocket tidak ada - tanya mau buat
+    if (!pocket) {
+      response = `⚠️ *Pocket "${data.pocket}" belum ada.*\n\n`;
+      response += `Mau buat pocket "${data.pocket.toUpperCase()}" dengan saldo berapa?\n`;
+      response += `Contoh: *ya 500000* (buat + set saldo + simpan transaksi)\n`;
+      response += `Atau *tidak* untuk batal`;
+
+      session.step = 'create_pocket_expense';
+      session.data = { ...data, createPocket: true, action: 'expense' };
+      await sock.sendMessage(from, { text: response });
+      return;
+    }
+
+    // Warning jika saldo kurang
+    const sisa = pocket.balance - data.amount;
+    const isLowBalance = sisa < 0;
+
+    // Normal case: just save it, the user can undo. Edits and minus balance still ask.
+    if (!isLowBalance && !data.replaceId) {
+      return quickSave(sock, from, session, 'expense', { ...data, pocketId: pocket.id }, pocket);
+    }
+
+    response += `💸 ${data.note} - ${formatRupiah(data.amount)}\n`;
+    response += `📂 Kategori: ${categoryLabels[data.category] || data.category}\n`;
+    response += `💳 Dari: ${pocket.name.toUpperCase()} (${formatRupiah(pocket.balance)})\n`;
+    response += `💰 Sisa: ${formatRupiah(sisa)} ${isLowBalance ? '⚠️ MINUS' : ''}\n`;
+
+    if (isLowBalance) {
+      response += `\n⚠️ *Saldo akan minus Rp${formatNumber(Math.abs(sisa))}.* Tetap lanjut?`;
+    }
+
+    session.data = { ...data, pocketId: pocket.id, category: data.category };
+
+  } else if (action === 'income') {
+    const pocket = await getPocketByName(data.pocket);
+
+    // Pocket tidak ada - tanya mau buat
+    if (!pocket) {
+      response = `⚠️ *Pocket "${data.pocket}" belum ada.*\n\n`;
+      response += `Mau buat pocket "${data.pocket.toUpperCase()}" dengan saldo berapa?\n`;
+      response += `Contoh: *ya 500000* (buat + set saldo + simpan transaksi)\n`;
+      response += `Atau *tidak* untuk batal`;
+
+      session.step = 'create_pocket_income';
+      session.data = { ...data, createPocket: true, action: 'income' };
+      await sock.sendMessage(from, { text: response });
+      return;
+    }
+
+    if (!data.replaceId) {
+      return quickSave(sock, from, session, 'income', { ...data, pocketId: pocket.id }, pocket);
+    }
+
+    response += `💰 ${data.note} - ${formatRupiah(data.amount)}\n`;
+    response += `📂 Sumber: ${sumberLabels[data.sumber] || data.sumber}\n`;
+    response += `💳 Ke: ${pocket.name.toUpperCase()} (${formatRupiah(pocket.balance)})\n`;
+    response += `💰 Saldo: ${formatRupiah(pocket.balance + data.amount)}\n`;
+    session.data = { ...data, pocketId: pocket.id, sumber: data.sumber };
+
+  } else if (action === 'transfer') {
+    const fromPocket = await getPocketByName(data.fromPocket);
+    const toPocket = await getPocketByName(data.toPocket);
+
+    // Pocket tidak ada
+    if (!fromPocket || !toPocket) {
+      await sock.sendMessage(from, {
+        text: `❌ Pocket tidak ditemukan.\nDari: ${data.fromPocket} - Ke: ${data.toPocket}\nGunakan *cek saldo* untuk lihat daftar.`
+      });
+      return;
+    }
+
+    if (fromPocket.id === toPocket.id) {
+      await sock.sendMessage(from, { text: '❌ Tidak bisa transfer ke pocket yang sama.' });
+      return;
+    }
+
+    // Warning jika saldo kurang
+    const sisa = fromPocket.balance - data.amount;
+    const isLowBalance = sisa < 0;
+
+    response += `🔄 Transfer ${formatRupiah(data.amount)}\n`;
+    response += `📤 ${fromPocket.name.toUpperCase()}: ${formatRupiah(fromPocket.balance)} → ${formatRupiah(sisa)} ${isLowBalance ? '⚠️ MINUS' : ''}\n`;
+    response += `📥 ${toPocket.name.toUpperCase()}: ${formatRupiah(toPocket.balance)} → ${formatRupiah(toPocket.balance + data.amount)}\n`;
+
+    if (isLowBalance) {
+      response += `\n⚠️ *Saldo ${fromPocket.name.toUpperCase()} akan minus Rp${formatNumber(Math.abs(sisa))}.* Tetap lanjut?`;
+    }
+
+    session.data = { ...data, fromPocketId: fromPocket.id, toPocketId: toPocket.id };
+
+  } else if (action === 'adjustment') {
+    const pocket = await getPocketByName(data.pocket);
+
+    // Pocket tidak ada
+    if (!pocket) {
+      await sock.sendMessage(from, { text: `❌ Pocket "${data.pocket}" tidak ditemukan.` });
+      return;
+    }
+
+    const diff = data.amount - pocket.balance;
+    response += `✏️ Koreksi ${pocket.name.toUpperCase()}\n`;
+    response += `💰 Sebelum: ${formatRupiah(pocket.balance)}\n`;
+    response += `💰 Sesudah: ${formatRupiah(data.amount)}\n`;
+    response += `📊 Selisih: ${diff >= 0 ? '+' : ''}${formatRupiah(diff)}\n`;
+    session.data = { ...data, pocketId: pocket.id };
+
+  } else if (action === 'setup_pocket') {
+    // Check if pocket exists
+    const existing = await getPocketByName(data.name);
+    if (existing) {
+      await sock.sendMessage(from, {
+        text: `❌ Pocket ${data.name.toUpperCase()} sudah ada.\nSaldo: ${formatRupiah(existing.balance)}`
+      });
+      return;
+    }
+    response += `💳 Pocket ${data.name.toUpperCase()} dibuat\n`;
+    response += `💰 Saldo awal: ${formatRupiah(data.balance)}\n`;
+  }
+
+  response += '\nBalas *ya* untuk simpan, atau *batal*.';
+  session.step = 'confirm';
+
+  await sock.sendMessage(from, { text: response });
+  await sendPoll(sock, from, 'Lanjut simpan?', ['ya', 'batal']);
+};
+
+// Handle commands
+const handleCommand = async (sock, from, command, session) => {
+  const { command: cmd, args, pocket, id } = command;
+
+  if (cmd === 'help') {
+    await sock.sendMessage(from, { text: helpMessage });
+
+  } else if (cmd === 'undo') {
+    const ids = lastSaved.get(from);
+    if (!ids?.length) {
+      await sock.sendMessage(from, { text: '🤷 Belum ada catatan baru yang bisa di-undo. Pakai *koreksi* untuk ubah transaksi lama.' });
+      return;
+    }
+    const removed = [];
+    for (const txId of ids) {
+      const tx = await getTransactionById(txId);
+      if (tx) { removed.push(`${tx.note} ${short(Math.abs(tx.amount))}`); await deleteTransaction(txId); }
+    }
+    lastSaved.delete(from);
+    await react(sock, session, '↩️');
+    await sock.sendMessage(from, { text: removed.length ? `↩️ Oke, dibatalkan: ${removed.join(', ')}. Saldo sudah dikembalikan.` : '🤷 Transaksinya sudah tidak ada.' });
+
+  } else if (cmd === 'budget') {
+    await handleBudget(sock, from, args || '');
+
+  } else if (cmd === 'rekap') {
+    const month = parseMonthArg(args);
+    if (month === null) {
+      await sock.sendMessage(from, { text: '❓ Bulannya tidak kebaca. Contoh: *rekap*, *rekap nov*, *rekap nov 2026*' });
+      return;
+    }
+    const summary = await getMonthlySummary(month);
+    let response = `📊 *REKAP ${summary.month.toUpperCase()}*\n`;
+    response += `━━━━━━━━━━━━━━━━━━━━━━━\n\n`;
+
+    // Pocket balances
+    response += `💰 *SALDO POCKET:*\n`;
+    if (summary.pockets.length > 0) {
+      summary.pockets.forEach(p => {
+        response += `• ${p.name.toUpperCase()}: ${formatRupiah(p.balance)}\n`;
+      });
+      const totalAset = summary.pockets.reduce((sum, p) => sum + p.balance, 0);
+      response += `Total Aset: ${formatRupiah(totalAset)}\n\n`;
+    } else {
+      response += `Belum ada pocket.\n\n`;
+    }
+
+    // Expenses by category
+    if (summary.expenseByCategory.length > 0) {
+      response += `💸 *PENGELUARAN: ${formatRupiah(summary.totalExpense)}*\n`;
+      summary.expenseByCategory.forEach(item => {
+        const pct = (item.total / summary.totalExpense) * 100;
+        response += `${categoryLabels[item.category] || item.category}: ${formatRupiah(item.total)}\n${bar(pct)} ${pct.toFixed(0)}%\n`;
+      });
+      response += '\n';
+    }
+
+    // Income by sumber
+    if (summary.incomeBySumber.length > 0) {
+      response += `💵 *PEMASUKAN: ${formatRupiah(summary.totalIncome)}*\n`;
+      summary.incomeBySumber.forEach(item => {
+        response += `• ${sumberLabels[item.sumber] || item.sumber}: ${formatRupiah(item.total)}\n`;
+      });
+      response += '\n';
+    }
+
+    // Transfers
+    if (summary.transferCount > 0) {
+      response += `🔄 *TRANSFER: ${summary.transferCount}x* (${formatRupiah(summary.transferTotal)})\n\n`;
+    }
+
+    // Adjustments
+    if (summary.adjustmentCount > 0) {
+      response += `✏️ *KOREKSI SALDO: ${summary.adjustmentCount}x*\n\n`;
+    }
+
+    // Net flow
+    response += `📈 *NET FLOW: ${formatRupiah(summary.netFlow)}*`;
+
+    // Rekap as a chart picture with the text as caption; plain text if the chart can't be made
+    if (summary.expenseByCategory.length > 0) {
+      try {
+        const chart = {
+          type: 'doughnut',
+          data: {
+            labels: summary.expenseByCategory.map(c => c.category),
+            datasets: [{ data: summary.expenseByCategory.map(c => Math.round(c.total)) }]
+          },
+          options: { plugins: { title: { display: true, text: `Pengeluaran ${summary.month}` }, legend: { position: 'right' } } }
+        };
+        const url = `https://quickchart.io/chart?w=600&h=360&bkg=white&v=4&c=${encodeURIComponent(JSON.stringify(chart))}`;
+        await sock.sendMessage(from, { image: { url }, caption: response });
+        return;
+      } catch (error) {
+        console.error('Grafik rekap gagal:', error.message);
+      }
+    }
+    await sock.sendMessage(from, { text: response });
+
+  } else if (cmd === 'today') {
+    const summary = await getTodaySummary();
+    let response = `📅 *HARI INI (${summary.date})*\n\n`;
+
+    if (summary.transactions.length === 0) {
+      response += 'Belum ada transaksi hari ini.';
+    } else {
+      response += `💸 Pengeluaran: ${formatRupiah(summary.totalExpense)} (${summary.expenseCount})\n`;
+      response += `💵 Pemasukan: ${formatRupiah(summary.totalIncome)} (${summary.incomeCount})\n`;
+      response += `🔄 Transfer: ${summary.transferCount}\n`;
+      response += `✏️ Koreksi: ${summary.adjustmentCount}\n\n`;
+
+      response += `*DETAIL:*\n`;
+      summary.transactions.forEach((t, i) => {
+        const icon = t.type === 'expense' ? '💸' : t.type === 'income' ? '💵' : t.type === 'transfer' ? '🔄' : '✏️';
+        const amt = t.type === 'expense' ? -Math.abs(t.amount) : t.amount;
+        response += `#${t.id} ${icon} ${t.note} - ${formatRupiah(amt)}`;
+        if (t.pocket_name) response += ` (${t.pocket_name.toUpperCase()})`;
+        if (t.category) response += ` [${categoryLabels[t.category] || t.category}]`;
+        if (t.sumber) response += ` [${sumberLabels[t.sumber] || t.sumber}]`;
+        if (t.pocket_to_name) response += ` → ${t.pocket_to_name.toUpperCase()}`;
+        response += '\n';
+      });
+    }
+
+    await sock.sendMessage(from, { text: response });
+
+  } else if (cmd === 'cek_saldo') {
+    const pockets = await getAllPockets();
+
+    if (pockets.length === 0) {
+      await sock.sendMessage(from, { text: '💳 Belum ada pocket. Buat dengan *setup pocket nama saldo*' });
+      return;
+    }
+
+    if (pocket) {
+      // Detail specific pocket
+      const p = await getPocketByName(pocket);
+      if (!p) {
+        await sock.sendMessage(from, {
+          text: `❓ Pocket "${pocket}" tidak ada. Ini semua pocket kamu:\n\n${formatPocketList(pockets)}`
+        });
+        return;
+      }
+
+      // Get recent transactions for this pocket
+      const txs = await getTransactionsByRange(
+        dayjs().startOf('month').format('YYYY-MM-DD'),
+        dayjs().endOf('month').format('YYYY-MM-DD')
+      );
+      const pocketTxs = txs.filter(t => t.pocket_id === p.id);
+
+      let response = `💳 *${p.name.toUpperCase()}*\n`;
+      response += `Saldo: ${formatRupiah(p.balance)}\n\n`;
+
+      if (pocketTxs.length > 0) {
+        response += `*Transaksi bulan ini:*\n`;
+        pocketTxs.slice(0, 10).forEach(t => {
+          const icon = t.type === 'expense' ? '💸' : t.type === 'income' ? '💵' : t.type === 'transfer' ? '🔄' : '✏️';
+          response += `${icon} ${t.note} - ${formatRupiah(t.amount)}\n`;
+        });
+      }
+
+      await sock.sendMessage(from, { text: response });
+
+    } else {
+      // All pockets
+      let response = `💳 *SEMUA POCKET:*\n\n`;
+      response += formatPocketList(pockets);
+      const total = pockets.reduce((sum, p) => sum + p.balance, 0);
+      response += `\n\n💰 Total Aset: ${formatRupiah(total)}`;
+
+      await sock.sendMessage(from, { text: response });
+    }
+
+  } else if (cmd === 'koreksi') {
+    const transactions = await getRecentTransactions(10);
+
+    if (transactions.length === 0) {
+      await sock.sendMessage(from, { text: '📝 Belum ada transaksi untuk dikoreksi.' });
+      return;
+    }
+
+    let response = `📝 *10 TRANSAKSI TERAKHIR:*\n\n`;
+    transactions.forEach((t, i) => {
+      const icon = t.type === 'expense' ? '💸' : t.type === 'income' ? '💵' : t.type === 'transfer' ? '🔄' : '✏️';
+      const amt = t.type === 'expense' ? -Math.abs(t.amount) : t.amount;
+      response += `${i+1}. ${icon} ${t.note} - ${formatRupiah(amt)}`;
+      if (t.pocket_name) response += ` (${t.pocket_name.toUpperCase()})`;
+      if (t.category) response += ` [${categoryLabels[t.category] || t.category}]`;
+      if (t.sumber) response += ` [${sumberLabels[t.sumber] || t.sumber}]`;
+      response += '\n';
+    });
+    response += `\nBalas nomor (1-${transactions.length}) untuk edit/hapus, atau *batal*`;
+
+    session.step = 'select';
+    session.transactions = transactions;
+    await sock.sendMessage(from, { text: response });
+    await sendPoll(sock, from, 'Mau ubah yang mana?', transactions.map((t, i) => `${i + 1}. ${t.note.slice(0, 40)} ${short(t.amount)}`));
+
+  } else if (cmd === 'hapus') {
+    // "hapus" alone = last transaction; "hapus 12" = transaction #12 (shown in *hari*)
+    const tx = id ? await getTransactionById(id) : (await getRecentTransactions(1))[0];
+    if (!tx) {
+      await sock.sendMessage(from, { text: id ? `❌ Transaksi #${id} tidak ditemukan.` : '📝 Belum ada transaksi.' });
+      return;
+    }
+
+    session.action = 'delete';
+    session.data = { id: tx.id };
+    session.step = 'confirm';
+
+    let response = `🗑 *Hapus Transaksi #${tx.id}:*\n\n`;
+    response += `📝 ${tx.note}\n`;
+    response += `💰 ${formatRupiah(Math.abs(tx.amount))} (${tx.type})\n`;
+    response += `💳 ${tx.pocket_name?.toUpperCase()}\n\n`;
+    response += 'Balas *ya* untuk hapus, atau *batal*.';
+
+    await sock.sendMessage(from, { text: response });
+    await sendPoll(sock, from, 'Yakin hapus?', ['ya', 'batal']);
+
+  } else {
+    await sock.sendMessage(from, { text: '❌ Command tidak dikenal. Kirim *help* untuk bantuan.' });
+  }
+};
+
+// Handle pocket selection (when user didn't specify pocket in initial message)
+const handlePocketSelection = async (sock, from, userId, body, session) => {
+  const text = body.toLowerCase().trim();
+  const pockets = await getAllPockets();
+  const pocket = pockets.find(p => p.name === text);
+
+  if (!pocket && text.includes(' ')) {
+    await sock.sendMessage(from, {
+      text: `❌ Pocket "${text}" tidak ditemukan.\n` + formatPocketList(pockets) + '\n\nBalas nama pocket, atau *batal*.'
+    });
+    return;
+  }
+
+  // Unknown single word: showConfirmation offers to create that pocket
+  session.data.pocketId = pocket?.id ?? null;
+  session.data.pocket = pocket?.name ?? text;
+  session.step = 'confirm';
+
+  await showConfirmation(sock, from, session);
+};
+
+// Handle image/document messages (OCR)
+const handleImageMessage = async (sock, msg, caption) => {
+  const from = msg.key.remoteJid;
+  const isGroup = from.endsWith('@g.us');
+  const userId = from;
+
+  // Skip group messages
+  if (isGroup) return;
+
+  await react(sock, { msgKey: msg.key }, '⏳');
+  await sock.sendMessage(from, { text: pick(['📷 Bentar ya, lagi baca struknya...', '🧾 Oke, aku cek struknya dulu...']) });
+
+  try {
+    // Download media
+    const buffer = await downloadMediaMessage(msg, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+    const pockets = await getAllPockets();
+    const mime = (msg.message.imageMessage || msg.message.documentMessage)?.mimetype || 'image/jpeg';
+
+    // Gemini reads receipts far better than tesseract; tesseract is the fallback without an API key
+    const receipt = geminiEnabled() ? await readReceipt(buffer, mime) : null;
+    if (receipt) {
+      const expenses = receipt.items.map(i => ({ name: i.name, amount: i.amount, category: detectCategory(i.name) }));
+      return askStrukPocket(sock, from, caption, pockets, expenses, receipt.store);
+    }
+
+    // Extract text
+    const text = await extractTextFromImage(buffer);
+
+    if (!text || text.trim().length < 10) {
+      await sock.sendMessage(from, {
+        text: '❌ Tidak bisa membaca teks dari gambar. Pastikan gambar jelas dan struk terbaca.'
+      });
+      return;
+    }
+
+    // Parse struk
+    const pocketNames = pockets.map(p => p.name);
+    const expenses = parseIndonesianStruk(text, pocketNames)
+      || (parseStrukText(text, pocketNames) || []).map(p => ({ name: p.note, amount: p.amount, category: p.category }));
+
+    if (expenses.length === 0) {
+      await sock.sendMessage(from, {
+        text: `❌ Tidak menemukan pengeluaran valid di struk.\n\nTeks terdeteksi:\n${text.substring(0, 500)}`
+      });
+      return;
+    }
+
+    await askStrukPocket(sock, from, caption, pockets, expenses, '');
+  } catch (error) {
+    console.error('❌ OCR Error:', error);
+    await sock.sendMessage(from, {
+      text: '❌ Gagal memproses gambar. Silakan coba lagi.'
+    });
+  }
+};
+
+// Show what was read from a receipt and ask which pocket paid
+const askStrukPocket = async (sock, from, caption, pockets, expenses, store) => {
+  // Pocket from the caption ("struk alfamart gopay"), otherwise ask
+  const captionPocket = caption ? pockets.find(p => caption.toLowerCase().includes(p.name)) : null;
+
+  // Show detected expenses for confirmation
+  let response = `🧾 *Struk${store ? ' ' + store : ''}: ${expenses.length} item*\n\n`;
+  expenses.forEach((exp, i) => {
+    response += `${i + 1}. ${exp.name} - ${formatRupiah(exp.amount)}`;
+    if (exp.category) response += ` [${categoryLabels[exp.category] || exp.category}]`;
+    response += '\n';
+  });
+  response += `\nTotal: *${formatRupiah(expenses.reduce((sum, e) => sum + e.amount, 0))}*\n`;
+  response += captionPocket
+    ? `\n💳 Dari: ${captionPocket.name.toUpperCase()}\n*Balas "ya" untuk simpan semua, atau "batal"*`
+    : `\n❓ Bayar pakai pocket apa? Balas nama pocket (contoh: *cash*), atau *batal*\n${formatPocketList(pockets)}`;
+
+  // Store for confirmation
+  const session = getSession(from);
+  session.step = 'confirm_struk';
+  session.data = { expenses, pocketId: captionPocket?.id ?? null };
+
+  await sock.sendMessage(from, { text: response });
+  await sendPoll(sock, from, captionPocket ? 'Simpan semua?' : 'Bayar pakai pocket apa?', captionPocket ? ['ya', 'batal'] : pockets.map(p => p.name));
+};
+
+// Handle struk confirmation
+const handleStrukConfirmation = async (sock, from, userId, body, session) => {
+  const text = body.toLowerCase().trim();
+
+  const namedPocket = await getPocketByName(text);
+  const pocketId = namedPocket?.id ?? (YES_WORDS.includes(text) ? session.data.pocketId : null);
+
+  if (pocketId) {
+    const { expenses } = session.data;
+
+    let saved = 0;
+    let failed = 0;
+
+    const ids = [];
+    for (const exp of expenses) {
+      try {
+        ids.push((await addExpense(exp.name, exp.amount, exp.category || 'lain', pocketId)).id);
+        saved++;
+      } catch (error) {
+        console.error('Save expense error:', error);
+        failed++;
+      }
+    }
+
+    clearSession(userId);
+    await remember(from, ids);
+    await react(sock, session, '✅');
+
+    let response = `✅ *Struk Tersimpan!* Salah? Balas *undo* ↩️\n\n`;
+    response += `Berhasil: ${saved} item\n`;
+    if (failed > 0) response += `Gagal: ${failed} item\n`;
+
+    await sock.sendMessage(from, { text: response });
+
+  } else {
+    await sock.sendMessage(from, {
+      text: session.data.pocketId
+        ? '❓ Balas *ya* untuk simpan, atau *batal*.'
+        : '❓ Balas nama pocket (contoh: *cash*), atau *batal*.'
+    });
+  }
+};
+
+// Bot response handler wrapper
+const handleIncomingMessage = async (sock, msg, body) => {
+  const from = msg.key.remoteJid;
+  const isGroup = from.endsWith('@g.us');
+  const userId = from;
+
+  // Skip group messages
+  if (isGroup) return;
+
+  // Get user session
+  const session = getSession(userId);
+  session.msgKey = msg.key;
+  const text = body.toLowerCase().trim();
+
+  // "batal" always works, in any flow
+  if (session.step !== 'idle' && CANCEL_WORDS.includes(text)) {
+    clearSession(userId);
+    await sock.sendMessage(from, { text: '❌ Oke, dibatalkan.' });
+    return;
+  }
+
+  // Handle struk confirmation flow
+  if (session.step === 'confirm_struk') {
+    await handleStrukConfirmation(sock, from, userId, body, session);
+    return;
+  }
+
+  // Handle confirmation flow (including "pocket belum ada, buat dulu?")
+  if (['confirm', 'create_pocket_expense', 'create_pocket_income'].includes(session.step)) {
+    await handleConfirmation(sock, from, userId, body, session);
+    return;
+  }
+
+  // Typing a command in the middle of "koreksi" leaves that flow instead of trapping the user
+  if ((session.step === 'select' && !/^\d+/.test(text)) || (session.step === 'edit' && text !== 'hapus' && parseCommand(body))) {
+    clearSession(userId);
+    return handleIncomingMessage(sock, msg, body);
+  }
+
+  // Handle koreksi flow
+  if (session.step === 'select' || session.step === 'edit') {
+    await handleKoreksiFlow(sock, from, userId, body, session);
+    return;
+  }
+
+  // Handle pocket selection
+  if (session.step === 'ask_pocket') {
+    await handlePocketSelection(sock, from, userId, body, session);
+    return;
+  }
+
+  // Parse command
+  const command = parseCommand(body);
+  if (command) {
+    await handleCommand(sock, from, command, session);
+    return;
+  }
+
+  // Parse message for transaction
+  const pockets = await getAllPockets();
+  const pocketNames = pockets.map(p => p.name);
+  let parsed = parseMessage(body, pocketNames);
+
+  if (!parsed) {
+    // Let Gemini translate free text ("tadi ngopi 25 rebu pake gopay") into the bot's format
+    const aiCommand = await interpretText(body, pocketNames);
+    const aiParsed = aiCommand ? parseMessage(aiCommand, pocketNames) : null;
+    if (aiParsed) {
+      console.log(`🤖 Gemini: "${body}" -> "${aiCommand}"`);
+      parsed = aiParsed;
+    } else {
+      await react(sock, session, '🤔');
+      await sock.sendMessage(from, {
+        text: pick(['🤔 Hmm, aku belum nangkep maksudnya.', '🤔 Maaf, yang ini aku belum paham.']) +
+          '\n\nCoba gini: *makan 25rb cash*, *saldo*, atau *rekap*.\nKetik *help* buat lihat semua yang bisa aku lakukan.'
+      });
+      return;
+    }
+  }
+
+  // Several things in one chat ("makan 20k, kopi 10k cash" / "makan 23k cash; cek saldo")
+  if (Array.isArray(parsed)) {
+    await handleMultiple(sock, from, parsed, pockets, session);
+    return;
+  }
+
+  await handleParsed(sock, from, parsed, pockets, session);
+};
+
+// Handle several parsed actions from one message
+const handleMultiple = async (sock, from, actions, pockets, session) => {
+  const commands = actions.filter(a => a.type === 'command');
+  const txs = actions.filter(a => a.type !== 'command');
+
+  for (const cmd of commands) await handleCommand(sock, from, cmd, session);
+  if (txs.length === 0) return;
+  if (txs.length === 1) return handleParsed(sock, from, txs[0], pockets, session);
+
+  if (txs.some(t => !['expense', 'income'].includes(t.type))) {
+    await sock.sendMessage(from, {
+      text: '🙏 Transfer, koreksi saldo, dan setup pocket dikirim satu per satu ya.'
+    });
+    return;
+  }
+
+  // An item without a pocket uses the pocket named elsewhere in the same chat
+  const sharedPocket = txs.find(t => t.pocket)?.pocket || await getSetting('last_pocket');
+  const items = [];
+  for (const t of txs) {
+    const pocket = await getPocketByName(t.pocket || sharedPocket || '');
+    if (!pocket) {
+      await sock.sendMessage(from, {
+        text: `❓ Pocket untuk *${t.note}* belum jelas atau belum ada.\nSebut pocketnya, misal: *makan 20k, kopi 10k cash*\n\n${formatPocketList(pockets)}`
+      });
+      return;
+    }
+    items.push({ ...t, pocketId: pocket.id, pocketName: pocket.name });
+  }
+
+  const ids = await executeAction('batch', { items });
+  await remember(from, ids, items[items.length - 1].pocketName);
+
+  let response = `✅ ${items.length} catatan sekaligus, beres!\n\n`;
+  items.forEach(item => {
+    const icon = item.type === 'income' ? '💰' : categoryEmoji[item.category] || '💸';
+    response += `${icon} ${item.note} ${short(item.amount)} (${item.pocketName.toUpperCase()})\n`;
+  });
+  const total = items.reduce((sum, i) => sum + (i.type === 'income' ? 0 : i.amount), 0);
+  if (total) response += `\nTotal keluar: *${formatRupiah(total)}*`;
+  response += `\n\nSalah? Balas *undo* ↩️`;
+
+  await react(sock, session, '✅');
+  await sock.sendMessage(from, { text: response });
+};
+
+// Handle one parsed action
+const handleParsed = async (sock, from, parsed, pockets, session) => {
+  if (parsed.type === 'command') {
+    await handleCommand(sock, from, parsed, session);
+    return;
+  }
+
+  if (parsed.type === 'setup_pocket') {
+    const existing = await getPocketByName(parsed.name);
+    if (existing) {
+      await sock.sendMessage(from, {
+        text: `❌ Pocket ${parsed.name.toUpperCase()} sudah ada.\nSaldo: ${formatRupiah(existing.balance)}`
+      });
+      return;
+    }
+    session.action = 'setup_pocket';
+    session.data = parsed;
+    await showConfirmation(sock, from, session);
+
+  } else if (parsed.type === 'expense' || parsed.type === 'income') {
+    // No pocket named: reuse the last pocket the user picked
+    if (!parsed.pocket) {
+      const last = await getSetting('last_pocket');
+      if (last && pockets.some(p => p.name === last)) parsed = { ...parsed, pocket: last, autoPocket: true };
+    }
+  }
+
+  if (parsed.type === 'expense') {
+    if (!parsed.pocket) {
+      let response = `📝 Terdeteksi: ${parsed.note} - ${formatRupiah(parsed.amount)}\n`;
+      response += `📂 Kategori: ${categoryLabels[parsed.category] || parsed.category}\n\n`;
+      response += `❓ Dari pocket mana?\n`;
+      response += formatPocketList(pockets);
+      response += pockets.length ? '\n\nBalas nama pocket (contoh: *cash*)' : 'Belum ada pocket. Balas nama pocket baru (contoh: *cash*)';
+
+      session.step = 'ask_pocket';
+      session.action = 'expense';
+      session.data = parsed;
+      await sock.sendMessage(from, { text: response });
+      await sendPoll(sock, from, 'Pilih pocket', pockets.map(p => p.name));
+      return;
+    }
+
+    // Let showConfirmation handle pocket creation if needed
+    session.action = 'expense';
+    session.data = { ...parsed, pocketId: null, category: parsed.category };
+    await showConfirmation(sock, from, session);
+
+  } else if (parsed.type === 'income') {
+    if (!parsed.pocket) {
+      let response = `📝 Terdeteksi pemasukan: ${parsed.note} - ${formatRupiah(parsed.amount)}\n`;
+      response += `📂 Sumber: ${sumberLabels[parsed.sumber] || parsed.sumber}\n\n`;
+      response += `❓ Ke pocket mana?\n`;
+      response += formatPocketList(pockets);
+      response += pockets.length ? '\n\nBalas nama pocket (contoh: *gopay*)' : 'Belum ada pocket. Balas nama pocket baru (contoh: *gopay*)';
+
+      session.step = 'ask_pocket';
+      session.action = 'income';
+      session.data = parsed;
+      await sock.sendMessage(from, { text: response });
+      await sendPoll(sock, from, 'Pilih pocket', pockets.map(p => p.name));
+      return;
+    }
+
+    const pocket = await getPocketByName(parsed.pocket);
+    if (!pocket) {
+      // Let showConfirmation handle pocket creation if needed
+      session.action = 'income';
+      session.data = { ...parsed, pocketId: null, sumber: parsed.sumber };
+      await showConfirmation(sock, from, session);
+      return;
+    }
+
+    session.action = 'income';
+    session.data = { ...parsed, pocketId: pocket.id, sumber: parsed.sumber };
+    await showConfirmation(sock, from, session);
+
+  } else if (parsed.type === 'transfer') {
+    const fromPocket = await getPocketByName(parsed.fromPocket);
+    const toPocket = await getPocketByName(parsed.toPocket);
+
+    if (!fromPocket || !toPocket) {
+      await sock.sendMessage(from, {
+        text: `❌ Pocket tidak ditemukan.\nDari: ${parsed.fromPocket} - Ke: ${parsed.toPocket}\nGunakan *cek saldo* untuk lihat daftar.`
+      });
+      return;
+    }
+
+    if (fromPocket.id === toPocket.id) {
+      await sock.sendMessage(from, {
+        text: '❌ Tidak bisa transfer ke pocket yang sama.'
+      });
+      return;
+    }
+
+    if (fromPocket.balance < parsed.amount) {
+      await sock.sendMessage(from, {
+        text: `❌ Saldo ${fromPocket.name.toUpperCase()} tidak cukup (${formatRupiah(fromPocket.balance)}).`
+      });
+      return;
+    }
+
+    session.action = 'transfer';
+    session.data = { ...parsed, fromPocketId: fromPocket.id, toPocketId: toPocket.id };
+    await showConfirmation(sock, from, session);
+
+  } else if (parsed.type === 'adjustment') {
+    const pocket = await getPocketByName(parsed.pocket);
+    if (!pocket) {
+      await sock.sendMessage(from, {
+        text: `❌ Pocket "${parsed.pocket}" tidak ditemukan.`
+      });
+      return;
+    }
+
+    session.action = 'adjustment';
+    session.data = { ...parsed, pocketId: pocket.id };
+    await showConfirmation(sock, from, session);
+  }
+};
+
+// Main function with auto-reconnect
+async function startBot(retryCount = 0) {
+  console.log(`🚀 Starting WhatsApp Expense Bot (Baileys)... ${retryCount > 0 ? `(Retry #${retryCount})` : ''}`);
+
+  const { state, saveCreds } = await useMultiFileAuthState('./.baileys_auth');
+
+  // Get latest version for better compatibility
+  const { version, isLatest } = await fetchLatestBaileysVersion();
+  console.log(`📦 Using Baileys version: ${version.join('.')} (latest: ${isLatest})`);
+
+  const sock = makeWASocket({
+    auth: state,
+    printQRInTerminal: false,
+    browser: Browsers.ubuntu('Chrome'),
+    qrTimeout: 60000,
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 60000,
+    keepAliveIntervalMs: 10000,
+    markOnlineOnConnect: true,
+    syncFullHistory: false,
+    maxMsgRetryCount: 5,
+    // Retry options
+    retryRequestDelayMs: 500,
+    maxRetries: 10,
+    // Better connection stability
+    fireInitQueries: true,
+    generateHighQualityLinkPreview: false,
+    transactionOpts: {
+      maxCommitRetries: 10,
+      delayBetweenTriesMs: 500
+    },
+    // Important: handle offline messages
+    shouldIgnoreJid: (jid) => jid === 'status@broadcast',
+    // Lets WhatsApp re-send our polls if a phone asks for them again
+    getMessage: async (key) => polls.get(key.id),
+    // Skip offline messages initially
+    ignoreOfflineMessages: true
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  let isConnected = false;
+  let isLoggedIn = false;
+
+  sock.ev.on('connection.update', (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (connection === 'connecting') status.state = 'connecting';
+    if (qr) {
+      status.state = 'qr';
+      status.qr = qr;
+      console.log('\n📱 Scan QR Code ini dengan WhatsApp Anda (atau buka http://localhost:3000):\n');
+      qrcode.generate(qr, { small: true });
+      console.log('\nAtau buka link ini di browser: https://web.whatsapp.com');
+    }
+
+    if (connection === 'open') {
+      retryCount = 0;
+      currentSock = sock;
+      status.state = 'online';
+      status.qr = null;
+      status.connectedAt = new Date().toISOString();
+      isConnected = true;
+      isLoggedIn = true;
+      console.log('✅ Bot siap! Menunggu pesan...');
+    }
+
+    if (connection === 'close') {
+      isConnected = false;
+      status.state = 'offline';
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+      console.log(`❌ Koneksi tertutup (code: ${statusCode}), reconnect: ${shouldReconnect}`);
+
+      if (shouldReconnect) {
+        // Exponential backoff: 5s, 10s, 20s, 30s, 30s...
+        const delayMs = Math.min(5000 * Math.pow(2, retryCount), 30000);
+        console.log(`⏳ Reconnect dalam ${delayMs/1000} detik...`);
+        setTimeout(() => startBot(retryCount + 1), delayMs);
+      } else {
+        isLoggedIn = false;
+        status.state = 'logged_out';
+        console.log('🔒 Logged out, hapus folder .baileys_auth untuk scan ulang');
+      }
+    }
+  });
+
+  // Handle stream errors
+  sock.ev.on('connection.update', (update) => {
+    if (update.connection === 'connecting') {
+      console.log('🔄 Menghubungkan...');
+    }
+  });
+
+  // Handle errors
+  sock.ws.on('error', (err) => {
+    console.error('❌ WebSocket error:', err.message);
+  });
+
+  // Handle messages
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    for (const msg of messages) {
+      if (!msg.message || msg.key.fromMe) continue;
+
+      // A tap on one of our polls: decrypt the vote and handle it as if the option was typed
+      if (msg.message.pollUpdateMessage) {
+        const choice = readPollVote(sock, msg);
+        if (choice) await safeHandle(sock, msg, () => handleIncomingMessage(sock, msg, choice));
+        continue;
+      }
+
+      if (msg.message.audioMessage) {
+        await safeHandle(sock, msg, () => handleVoiceMessage(sock, msg));
+        continue;
+      }
+
+      // Get text from message (text, image caption, document caption)
+      let body = '';
+      let isImage = false;
+
+      if (msg.message.conversation) {
+        body = msg.message.conversation;
+      } else if (msg.message.extendedTextMessage?.text) {
+        body = msg.message.extendedTextMessage.text;
+      } else if (msg.message.imageMessage) {
+        isImage = true;
+        body = msg.message.imageMessage.caption || '';
+      } else if (msg.message.documentMessage) {
+        isImage = true;
+        body = msg.message.documentMessage.caption || '';
+      } else {
+        continue; // Skip unsupported messages
+      }
+
+      console.log(`📨 Pesan masuk: ${body.slice(0, 60)}${isImage ? ' [GAMBAR]' : ''}`);
+
+      await safeHandle(sock, msg, () => isImage
+        ? handleImageMessage(sock, msg, body)
+        : handleIncomingMessage(sock, msg, body));
+    }
+  });
+}
+
+let currentSock = null;
+
+// Typing indicator, first-time welcome, status page counters and one shared error reply
+const safeHandle = async (sock, msg, work) => {
+  const jid = msg.key.remoteJid;
+  if (jid.endsWith('@g.us')) return;
+  try {
+    await sock.sendPresenceUpdate('composing', jid).catch(() => {});
+    const known = (await getChats()).includes(jid);
+    await touchChat(jid);
+    if (!known) {
+      await sock.sendMessage(jid, { text: `Halo! 👋 Aku bot pencatat keuangan.\nCukup chat kayak ngobrol, misal *makan siang 25rb cash*, nanti aku catat.\nKetik *help* buat lihat semua fitur.` });
+    }
+    await work();
+    status.lastMessageAt = new Date().toISOString();
+    status.messagesHandled++;
+  } catch (error) {
+    console.error('❌ Error handling message:', error);
+    try {
+      await sock.sendMessage(jid, { text: '😵 Ups, ada yang error di aku. Coba kirim lagi ya.' });
+    } catch (sendErr) {
+      console.error('❌ Failed to send error message:', sendErr);
+    }
+  } finally {
+    sock.sendPresenceUpdate('paused', jid).catch(() => {});
+  }
+};
+
+// Decrypt a vote on one of our polls; returns the chosen option text or null
+const readPollVote = (sock, msg) => {
+  const update = msg.message.pollUpdateMessage;
+  const pollMsg = polls.get(update.pollCreationMessageKey?.id);
+  if (!pollMsg) return null;
+  const pollEncKey = pollMsg.messageContextInfo?.messageSecret;
+  const options = (pollMsg.pollCreationMessage || pollMsg.pollCreationMessageV3 || pollMsg.pollCreationMessageV2)?.options || [];
+  // WhatsApp may address us/the voter by phone jid or by LID; try every combination
+  const me = [sock.user?.id, sock.user?.lid].filter(Boolean).map(j => jidNormalizedUser(j));
+  const voter = [msg.key.remoteJidAlt, msg.key.remoteJid, msg.key.participantAlt, msg.key.participant].filter(Boolean).map(j => jidNormalizedUser(j));
+  for (const pollCreatorJid of me) {
+    for (const voterJid of voter) {
+      try {
+        const vote = decryptPollVote(update.vote, { pollEncKey, pollCreatorJid, pollMsgId: update.pollCreationMessageKey.id, voterJid });
+        const hash = vote.selectedOptions?.[0] && Buffer.from(vote.selectedOptions[0]).toString('hex');
+        if (!hash) return null; // vote removed
+        const chosen = options.find(o => createHash('sha256').update(o.optionName).digest('hex') === hash);
+        return chosen?.optionName ?? null;
+      } catch { /* wrong jid combination, try the next */ }
+    }
+  }
+  console.error('Vote poll tidak bisa dibaca');
+  return null;
+};
+
+// Voice note -> Gemini transcript -> handled like a typed message
+const handleVoiceMessage = async (sock, msg) => {
+  const jid = msg.key.remoteJid;
+  if (!geminiEnabled()) {
+    await sock.sendMessage(jid, { text: '🎤 Voice note butuh AI Gemini, dan belum diatur. Lihat bagian "Gemini" di README ya. Sementara ketik saja dulu 🙏' });
+    return;
+  }
+  await react(sock, { msgKey: msg.key }, '🎧');
+  const buffer = await downloadMediaMessage(msg, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+  const pockets = await getAllPockets();
+  const heard = await transcribeVoice(buffer, msg.message.audioMessage.mimetype || 'audio/ogg', pockets.map(p => p.name));
+  if (!heard) {
+    await sock.sendMessage(jid, { text: '🎤 Maaf, suaranya belum bisa aku tangkap. Coba ulangi atau ketik saja ya.' });
+    return;
+  }
+  await sock.sendMessage(jid, { text: `🎤 _"${heard.transcript}"_` });
+  if (heard.command) await handleIncomingMessage(sock, msg, heard.command);
+};
+
+// ==================== BUDGET ====================
+
+const handleBudget = async (sock, from, args) => {
+  const words = args.split(/\s+/).filter(Boolean);
+  const categories = Object.keys(categoryLabels);
+  const toCategory = (word) => categories.find(c => c.startsWith(word)) || detectCategory(word);
+
+  if (words[0] === 'hapus' && words[1]) {
+    const category = toCategory(words[1]);
+    await deleteBudget(category);
+    await sock.sendMessage(from, { text: `🗑 Budget ${category} dihapus.` });
+    return;
+  }
+
+  if (words.length >= 2) {
+    const amount = parseAmount(words.slice(1).join(' '));
+    const category = toCategory(words[0]);
+    if (!amount) {
+      await sock.sendMessage(from, { text: '❓ Contoh: *budget makan 1.5jt*' });
+      return;
+    }
+    await setBudget(category, amount);
+    await sock.sendMessage(from, { text: `🎯 Budget ${categoryLabels[category]} bulan ini: *${formatRupiah(amount)}*.\nAku kasih tahu kalau sudah 80% dan kalau habis ya.${await budgetLine(category)}` });
+    return;
+  }
+
+  const budgets = await getBudgets();
+  if (budgets.length === 0) {
+    await sock.sendMessage(from, { text: '🎯 Belum ada budget.\nContoh: *budget makan 1.5jt*, *budget transport 500rb*\nKategori: ' + categories.join(', ') });
+    return;
+  }
+  const spent = await getExpenseByCategory(dayjs().startOf('month').format('YYYY-MM-DD'), dayjs().endOf('month').format('YYYY-MM-DD'));
+  let response = `🎯 *Budget bulan ini*\n\n`;
+  for (const b of budgets) {
+    const used = spent.find(c => c.category === b.category)?.total || 0;
+    const pct = Math.round(used / b.amount * 100);
+    response += `${categoryLabels[b.category] || b.category}\n${bar(pct)} ${pct}%  (${short(used)}/${short(b.amount)})${pct >= 100 ? ' 🚨' : pct >= 80 ? ' ⚠️' : ''}\n\n`;
+  }
+  response += '_Ubah: budget makan 2jt · Hapus: budget hapus makan_';
+  await sock.sendMessage(from, { text: response });
+};
+
+// ==================== REMINDERS & REPORTS ====================
+
+// Weekly report text: last week vs the week before, top categories, budgets
+const weeklyReport = async (today = dayjs()) => {
+  const thisMonday = today.subtract((today.day() + 6) % 7, 'day').startOf('day');
+  const start = thisMonday.subtract(7, 'day'), end = thisMonday.subtract(1, 'day');
+  const prevStart = start.subtract(7, 'day'), prevEnd = start.subtract(1, 'day');
+  const fmt = d => d.format('YYYY-MM-DD');
+  const cats = await getExpenseByCategory(fmt(start), fmt(end));
+  const prev = await getExpenseByCategory(fmt(prevStart), fmt(prevEnd));
+  const total = cats.reduce((s, c) => s + c.total, 0);
+  const prevTotal = prev.reduce((s, c) => s + c.total, 0);
+
+  let text = `📅 *Laporan minggu lalu* (${start.format('D/M')} - ${end.format('D/M')})\n\n`;
+  if (total === 0) return text + 'Minggu lalu tidak ada pengeluaran tercatat. Hemat banget, atau lupa nyatat? 😄';
+  text += `💸 Total keluar: *${formatRupiah(total)}*`;
+  if (prevTotal > 0) {
+    const change = Math.round((total - prevTotal) / prevTotal * 100);
+    text += change > 0 ? `\n📈 Naik ${change}% dari minggu sebelumnya` : change < 0 ? `\n📉 Turun ${-change}% dari minggu sebelumnya, mantap! 🎉` : '\n➡️ Sama dengan minggu sebelumnya';
+  }
+  text += '\n\n*Paling banyak:*\n';
+  for (const c of cats.slice(0, 3)) {
+    const before = prev.find(p => p.category === c.category)?.total || 0;
+    const note = before > 0 && c.total > before * 1.3 ? ` (naik dari ${short(before)} 👀)` : '';
+    text += `${categoryLabels[c.category] || c.category}: ${short(c.total)}${note}\n`;
+  }
+  return text;
+};
+
+const sentToday = new Set();
+const runOnce = async (key, job) => {
+  if (sentToday.has(key)) return;
+  sentToday.add(key);
+  try { await job(); } catch (error) { console.error('Pengingat gagal:', error.message); }
+};
+
+const broadcast = async (text) => {
+  for (const jid of await getChats()) await currentSock.sendMessage(jid, { text });
+};
+
+// Checked every minute: 21:00 daily nudge/summary, Monday 08:00 weekly report, 1st 08:00 monthly rekap
+setInterval(async () => {
+  if (!currentSock || status.state !== 'online') return;
+  const now = dayjs();
+  const hm = now.format('HH:mm'), day = now.format('YYYY-MM-DD');
+
+  if (hm === (process.env.REMINDER_TIME || '21:00')) {
+    await runOnce(`daily-${day}`, async () => {
+      const today = await getTodaySummary();
+      await broadcast(today.expenseCount === 0
+        ? pick(['🌙 Hari ini belum ada catatan pengeluaran. Ada jajan atau bayar sesuatu? Ketik aja, misal *makan 25rb*.', '🌙 Psst, hari ini belum nyatat apa-apa nih. Ada yang kelewat?'])
+        : `🌙 Rekap hari ini: keluar *${formatRupiah(today.totalExpense)}* dari ${today.expenseCount} transaksi. Ketik *hari* untuk detailnya.`);
+    });
+  }
+  if (hm === '08:00' && now.day() === 1) {
+    await runOnce(`weekly-${day}`, async () => broadcast(await weeklyReport(now)));
+  }
+  if (hm === '08:00' && now.date() === 1) {
+    await runOnce(`monthly-${day}`, async () => {
+      const last = now.subtract(1, 'month');
+      for (const jid of await getChats()) {
+        await currentSock.sendMessage(jid, { text: '🗓 Bulan baru! Ini rekap bulan lalu:' });
+        await handleCommand(currentSock, jid, { command: 'rekap', args: `${last.month() + 1} ${last.year()}` }, getSession(jid));
+      }
+    });
+  }
+  if (sentToday.size > 50) sentToday.clear();
+}, 60 * 1000);
+
+console.log('\n⏳ Menunggu QR Code...');
+await startBot();

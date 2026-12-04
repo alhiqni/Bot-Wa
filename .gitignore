@@ -1,0 +1,8 @@
+node_modules/
+.baileys_auth/
+.wwebjs_auth/
+.wwebjs_cache/
+data/
+*.db
+.env
+*.log

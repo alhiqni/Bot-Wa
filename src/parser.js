@@ -1,0 +1,565 @@
+// Parser for expense, income, transfer, adjustment messages
+// Supports various formats with pocket detection
+// Now supports multiple commands split by ; , lalu, then, dan
+
+// Category keywords for expenses
+const categoryKeywords = {
+  makanan: ['makan', 'minum', 'ngopi', 'sarapan', 'bakso', 'mie', 'sate', 'ayam', 'gorengan', 'martabak', 'roti', 'jus', 'boba', 'gofood', 'grabfood', 'kopi', 'teh', 'nasi', 'lauk', 'snack', 'jajan', 'warung', 'resto', 'restoran', 'kafe', 'coffee', 'mkn'],
+  transport: ['transport', 'bensin', 'parkir', 'tol', 'ojol', 'gojek', 'grab', 'taxi', 'bus', 'kereta', 'angkot', 'metro', 'trans', 'bnsn'],
+  belanja: ['belanja', 'beli', 'shop', 'mall', 'pasar', 'supermarket', 'minimarket', 'alfamart', 'indomaret', 'blnja'],
+  tagihan: ['listrik', 'air', 'internet', 'wifi', 'pulsa', 'kuota', 'pln', 'pdam', 'telkom', 'indihome', 'tagih', 'bayar', 'tghn'],
+  kesehatan: ['obat', 'dokter', 'klinik', 'rs', 'rumah sakit', 'puskesmas', 'apotek', 'farmasi', 'vitamin', 'suplemen', 'kshtn'],
+  hiburan: ['nonton', 'film', 'bioskop', 'game', 'netflix', 'spotify', 'youtube', 'premium', 'subscrip', 'hiburan'],
+  pendidikan: ['sekolah', 'kuliah', 'kursus', 'les', 'buku', 'pendidikan', 'spp', 'ukt'],
+  lain: ['lain', 'other', 'dll', 'dsb', 'macam', 'jenis', 'lln']
+};
+
+// Income source keywords
+const sumberKeywords = {
+  gaji: ['gaji', 'salary', 'upah', 'honorarium'],
+  bonus: ['bonus', 'thr', 'insentif', 'komisi'],
+  jualan: ['jualan', 'jual', 'penjualan', 'omset', 'profit'],
+  hadiah: ['hadiah', 'angpau', 'uang saku', 'uang jajan', 'gift'],
+  investasi: ['investasi', 'dividen', 'bunga', 'deposito', 'saham', 'mutual fund'],
+  pengembalian: ['kembali', 'return', 'refund', 'pengembalian'],
+  lain: ['lain', 'other', 'dll', 'lainnya']
+};
+
+// Pocket name aliases (akan di-match dengan DB)
+const pocketAliases = {
+  cash: ['cash', 'tunai', 'uang', 'dompet', 'csh'],
+  bri: ['bri', 'bank bri', 'bankrakyat'],
+  bca: ['bca', 'bank bca', 'bca mobile'],
+  bni: ['bni', 'bank bni'],
+  mandiri: ['mandiri', 'bank mandiri', 'livin'],
+  bsi: ['bsi', 'bank syariah', 'syariah'],
+  gopay: ['gopay', 'go pay', 'gpy'],
+  shopeepay: ['shopeepay', 'shopee pay', 'spay'],
+  ovo: ['ovo'],
+  dana: ['dana'],
+  linkaja: ['linkaja', 'link aja'],
+  jenius: ['jenius'],
+  neo: ['neo', 'bank neo'],
+  blu: ['blu', 'bank blu'],
+  sea: ['sea', 'sea bank'],
+  // custom pockets akan diambil dari DB
+};
+
+// Income keywords
+const incomeKeywords = ['tambah saldo', 'topup', 'top up', 'masuk', 'terima', 'tambah', 'income', 'pemasukan', 'nambah', 'isi saldo', 'isi ulang'];
+
+// Transfer keywords
+const transferKeywords = ['transfer', 'pindah', 'kirim', 'pindahkan', 'move'];
+
+// Adjustment keywords
+const adjustmentKeywords = ['koreksi saldo', 'koreksi', 'edit saldo', 'atur saldo', 'set saldo'];
+
+// Setup pocket keywords
+const setupKeywords = ['setup pocket', 'buat pocket', 'tambah pocket', 'daftar pocket', 'add pocket'];
+
+// Cek saldo keywords
+const cekSaldoKeywords = ['cek saldo', 'saldo', 'lihat saldo', 'balance'];
+
+// Help keywords
+const helpKeywords = ['help', 'bantuan', 'panduan', 'menu'];
+
+// Koreksi keywords
+const koreksiKeywords = ['koreksi', 'edit', 'ubah', 'perbaiki'];
+
+// Hapus keywords
+const hapusKeywords = ['hapus', 'delete', 'remove', 'batalkan'];
+
+// Natural language keywords for NLP
+const saldoNLPKeywords = ['berapa saldo', 'saldo saya', 'saldo ku', 'sisa saldo', 'cek saldo', 'lihat saldo', 'balance', 'saldo dong', 'saldo nya'];
+const helpNLPKeywords = ['command apa', 'fitur apa', 'cara pakai', 'bantuan', 'help dong', 'panduan', 'menu apa'];
+const rekapNLPKeywords = ['rekap dong', 'ringkasan', 'total pengeluaran', 'rekap bulan ini', 'laporan'];
+
+// Parse amount from various formats
+export const parseAmount = (text) => {
+  let amountText = text.toLowerCase();
+
+  // Handle "rb" or "k" suffix (e.g., "50rb", "50k")
+  const rbMatch = amountText.match(/(\d+(?:[.,]\d+)?)\s*(rb|k|ribu|rebu|rban)\b/);
+  if (rbMatch) {
+    return parseFloat(rbMatch[1].replace(',', '.')) * 1000;
+  }
+
+  // Handle "jt" suffix (e.g., "1.5jt")
+  const jtMatch = amountText.match(/(\d+(?:[.,]\d+)?)\s*(jt|juta)/);
+  if (jtMatch) {
+    return parseFloat(jtMatch[1].replace(',', '.')) * 1000000;
+  }
+
+  // Handle plain numbers with dot separator (e.g., "50.000")
+  const dotMatch = amountText.match(/(\d+(?:\.\d+)+)/);
+  if (dotMatch) {
+    return parseFloat(dotMatch[1].replace(/\./g, ''));
+  }
+
+  // Handle plain numbers (e.g., "50000")
+  const plainMatch = amountText.match(/(\d+)/);
+  if (plainMatch) {
+    return parseFloat(plainMatch[1]);
+  }
+
+  return null;
+};
+
+// Keyword must start a word: "makanan" matches "makan", but "kursi" doesn't match "rs"
+const startsWord = (text, keyword) => new RegExp(`(^|[^a-z])${keyword}`).test(text);
+
+// Detect category from text
+export const detectCategory = (text) => {
+  const lowerText = text.toLowerCase();
+
+  for (const [category, keywords] of Object.entries(categoryKeywords)) {
+    for (const keyword of keywords) {
+      if (startsWord(lowerText, keyword)) {
+        return category;
+      }
+    }
+  }
+
+  return 'lain';
+};
+
+// Detect income source from text
+const detectSumber = (text) => {
+  const lowerText = text.toLowerCase();
+
+  for (const [sumber, keywords] of Object.entries(sumberKeywords)) {
+    for (const keyword of keywords) {
+      if (startsWord(lowerText, keyword)) {
+        return sumber;
+      }
+    }
+  }
+
+  return 'lain';
+};
+
+// Detect pocket from text (using aliases)
+const detectPocket = (text, knownPockets = []) => {
+  const lowerText = text.toLowerCase();
+
+  // Check aliases first
+  for (const [pocket, aliases] of Object.entries(pocketAliases)) {
+    for (const alias of aliases) {
+      if (lowerText.includes(alias)) {
+        return pocket;
+      }
+    }
+  }
+
+  // Check known pockets from DB
+  for (const pocket of knownPockets) {
+    if (lowerText.includes(pocket.toLowerCase())) {
+      return pocket.toLowerCase();
+    }
+  }
+
+  return null;
+};
+
+// Extract pocket from "dari <pocket>" or "ke <pocket>"
+const extractPocketFromPreposition = (text, preposition) => {
+  const regex = new RegExp(`${preposition}\\s+(\\w+)`, 'i');
+  const match = text.match(regex);
+  return match ? match[1].toLowerCase() : null;
+};
+
+// Split multiple commands - detect command boundaries
+export const splitCommands = (text) => {
+  const lowerText = text.toLowerCase();
+
+  // First try explicit separators
+  let commands = text.split(/[;]|,(?!\d)\s*|\b(?:lalu|then|dan)\s+/i).map(s => s.trim()).filter(s => s.length > 0);
+
+  // If only 1 command after split, try to detect command boundaries
+  if (commands.length === 1) {
+    const single = commands[0];
+    const lowerSingle = single.toLowerCase();
+
+    // Find all potential command start positions
+    const commandStarts = [];
+
+    // Category keywords (expense starters)
+    for (const [cat, keywords] of Object.entries(categoryKeywords)) {
+      for (const kw of keywords) {
+        const regex = new RegExp(`\\b${kw}\\b`, 'gi');
+        let match;
+        while ((match = regex.exec(single)) !== null) {
+          commandStarts.push({ index: match.index, keyword: kw, type: 'expense' });
+        }
+      }
+    }
+
+    // Income keywords (longer first to avoid "tambah" matching before "tambah saldo")
+    for (const kw of ['tambah saldo', 'topup', 'top up', 'masuk', 'terima', 'income', 'pemasukan', 'nambah', 'isi saldo', 'isi ulang']) {
+      // Use word boundary for multi-word keywords
+      const regex = kw.includes(' ')
+        ? new RegExp(`\\b${kw.replace(/\s+/g, '\\s+')}\\b`, 'gi')
+        : new RegExp(`\\b${kw}\\b`, 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index, keyword: kw, type: 'income' });
+      }
+    }
+
+    // "tambah" alone - only if not part of "tambah saldo"
+    const tambahRegex = /\btambah\b(?!\s+saldo)/gi;
+    let match;
+    while ((match = tambahRegex.exec(single)) !== null) {
+      commandStarts.push({ index: match.index, keyword: 'tambah', type: 'income' });
+    }
+
+    // Transfer keywords
+    for (const kw of ['transfer', 'pindah', 'kirim', 'pindahkan', 'move']) {
+      const regex = new RegExp(`\\b${kw}\\b`, 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index, keyword: kw, type: 'transfer' });
+      }
+    }
+
+    // Setup pocket
+    for (const kw of ['setup pocket', 'buat pocket', 'tambah pocket', 'daftar pocket', 'add pocket']) {
+      const regex = new RegExp(kw.replace(/\s+/g, '\\s+'), 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index, keyword: kw, type: 'setup_pocket' });
+      }
+    }
+
+    // Adjustment
+    for (const kw of ['koreksi saldo', 'edit saldo', 'atur saldo', 'set saldo']) {
+      const regex = new RegExp(kw.replace(/\s+/g, '\\s+'), 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index, keyword: kw, type: 'adjustment' });
+      }
+    }
+
+    // Help, rekap, hari, cek saldo commands
+    for (const kw of ['help', 'bantuan', 'panduan', 'menu']) {
+      const regex = new RegExp(`\\b${kw}\\b`, 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index, keyword: kw, type: 'help' });
+      }
+    }
+    for (const kw of ['rekap', 'ringkasan', 'laporan']) {
+      const regex = new RegExp(`\\b${kw}\\b`, 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index, keyword: kw, type: 'rekap' });
+      }
+    }
+    for (const kw of ['hari', 'today']) {
+      const regex = new RegExp(`\\b${kw}\\b`, 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index, keyword: kw, type: 'today' });
+      }
+    }
+    for (const kw of ['cek saldo', 'saldo', 'lihat saldo', 'balance']) {
+      // Avoid matching "sisa saldo" inside "makan 23k dari cash saldo"
+      const regex = new RegExp(`(^|\\s)${kw}(\\s|$)`, 'gi');
+      let match;
+      while ((match = regex.exec(single)) !== null) {
+        commandStarts.push({ index: match.index + (match[1] ? match[1].length : 0), keyword: kw, type: 'cek_saldo' });
+      }
+    }
+
+    // Sort by position
+    commandStarts.sort((a, b) => a.index - b.index);
+
+    // Remove overlapping matches (keep longer keyword when one contains another)
+    const filtered = [];
+    for (const cmd of commandStarts) {
+      const isContained = filtered.some(f =>
+        cmd.index >= f.index &&
+        cmd.index + cmd.keyword.length <= f.index + f.keyword.length &&
+        cmd.keyword !== f.keyword
+      );
+      if (!isContained) {
+        filtered.push(cmd);
+      }
+    }
+
+    // Sort by position again after filtering
+    filtered.sort((a, b) => a.index - b.index);
+
+    // Split at command boundaries (skip first one at index 0)
+    const splitPoints = filtered
+      .filter(c => c.index > 0)
+      .map(c => c.index);
+
+    if (splitPoints.length > 0) {
+      const newCommands = [];
+      let lastIdx = 0;
+      for (const idx of splitPoints) {
+        newCommands.push(single.slice(lastIdx, idx).trim());
+        lastIdx = idx;
+      }
+      newCommands.push(single.slice(lastIdx).trim());
+      return newCommands.filter(s => s.length > 0);
+    }
+  }
+
+  return commands;
+};
+
+// Parse single command (helper)
+const parseSingleCommand = (text, knownPockets = []) => {
+  const lowerText = text.toLowerCase().trim();
+  const amount = parseAmount(text);
+
+  // Exact command matching first (help, rekap, hari, koreksi, hapus)
+  const exactCmd = parseCommand(text);
+  if (exactCmd) {
+    return { type: 'command', ...exactCmd };
+  }
+
+  // Natural language: "berapa sisa saldo ku", "saldo saya berapa", "cek saldo dong"
+  if (saldoNLPKeywords.some(kw => lowerText.includes(kw))) {
+    let pocket = null;
+    for (const p of knownPockets) {
+      if (lowerText.includes(p.toLowerCase())) {
+        pocket = p;
+        break;
+      }
+    }
+    return {
+      type: 'command',
+      command: 'cek_saldo',
+      pocket,
+      isNLP: true
+    };
+  }
+
+  // Natural language help: "command apa aja", "fitur apa", "cara pakai", "bantuan dong"
+  if (helpNLPKeywords.some(kw => lowerText.includes(kw))) {
+    return { type: 'command', command: 'help', isNLP: true };
+  }
+
+  // Natural language rekap: "rekap dong", "ringkasan", "total pengeluaran"
+  if (rekapNLPKeywords.some(kw => lowerText.includes(kw))) {
+    return { type: 'command', command: 'rekap', isNLP: true };
+  }
+
+  // Setup pocket: "setup pocket cash 500000"
+  for (const kw of setupKeywords) {
+    if (lowerText.startsWith(kw)) {
+      const rest = text.slice(kw.length).trim();
+      const parts = rest.split(/\s+/);
+      if (parts.length >= 2) {
+        return {
+          type: 'setup_pocket',
+          name: parts[0].toLowerCase(),
+          balance: parseAmount(parts[1]) || 0
+        };
+      }
+    }
+  }
+
+  // Adjustment: "koreksi saldo cash 480000"
+  for (const kw of ['koreksi saldo', 'edit saldo', 'atur saldo', 'set saldo']) {
+    if (lowerText.startsWith(kw)) {
+      const rest = text.slice(kw.length).trim();
+      const parts = rest.split(/\s+/);
+      if (parts.length >= 2) {
+        return {
+          type: 'adjustment',
+          pocket: parts[0].toLowerCase(),
+          amount: parseAmount(parts[1]) || 0
+        };
+      }
+    }
+  }
+
+  // Transfer: "transfer cash ke gopay 50000" or "pindah uang dari cash ke gopay 50k"
+  for (const kw of ['transfer', 'pindah', 'kirim', 'pindahkan', 'move']) {
+    if (lowerText.includes(kw)) {
+      let fromPocket = null;
+      let toPocket = null;
+
+      // Try "dari X ke Y" pattern
+      const dariKeMatch = lowerText.match(/dari\s+(\w+)\s+ke\s+(\w+)/);
+      if (dariKeMatch) {
+        fromPocket = dariKeMatch[1];
+        toPocket = dariKeMatch[2];
+      } else {
+        // Try "X ke Y" pattern (after transfer keyword)
+        const afterTransfer = lowerText.split(kw)[1] || '';
+        const keMatch = afterTransfer.match(/(\w+)\s+ke\s+(\w+)/);
+        if (keMatch) {
+          fromPocket = keMatch[1];
+          toPocket = keMatch[2];
+        }
+      }
+
+      // Resolve pocket names
+      fromPocket = detectPocket(fromPocket || '', knownPockets) || fromPocket;
+      toPocket = detectPocket(toPocket || '', knownPockets) || toPocket;
+
+      if (fromPocket && toPocket) {
+        return {
+          type: 'transfer',
+          fromPocket,
+          toPocket,
+          amount: amount || 0,
+          note: text.replace(/transfer|pindah|kirim|pindahkan|move/gi, '').trim()
+        };
+      }
+    }
+  }
+
+  // Income: "tambah saldo gopay 100k dari gaji" or "topup bri 2jt dari bonus"
+  for (const kw of ['tambah saldo', 'topup', 'top up', 'masuk', 'terima', 'tambah', 'income', 'pemasukan', 'nambah', 'isi saldo', 'isi ulang']) {
+    if (lowerText.includes(kw)) {
+      // Extract pocket after keyword
+      const afterKeyword = lowerText.split(kw)[1] || '';
+      const pocket = detectPocket(afterKeyword, knownPockets) || extractPocketFromPreposition(afterKeyword, 'ke') || extractPocketFromPreposition(afterKeyword, 'untuk');
+
+      // Extract sumber from "dari <sumber>"
+      const sumberMatch = lowerText.match(/dari\s+(\w+)/);
+      const sumber = sumberMatch ? detectSumber(sumberMatch[1]) : detectSumber(text);
+
+      // Description/note
+      const note = text.replace(new RegExp(kw, 'gi'), '').replace(/dari\s+\w+/gi, '').trim();
+
+      if (pocket && amount) {
+        return {
+          type: 'income',
+          pocket,
+          amount,
+          sumber,
+          note: note || 'Pemasukan'
+        };
+      }
+    }
+  }
+
+  // Expense: "makan 23k dari cash" or "beli kopi 25rb cash".
+  // A bare number under 100 ("25 rebu" typos, "2 gelas") is more likely a misread than a price.
+  if (amount && amount >= 100) {
+    // Check for "dari/pake/via <pocket>" or pocket at end
+    const dariMatch = lowerText.match(/(?:dari|pake|pakai|via)\s+(\w+)/);
+    let pocket = dariMatch ? detectPocket(dariMatch[1], knownPockets) : null;
+
+    // If no "dari", check last word as pocket
+    let pocketWord = null;
+    if (!pocket) {
+      const words = text.trim().split(/\s+/);
+      const lastWord = words[words.length - 1].toLowerCase();
+      pocket = detectPocket(lastWord, knownPockets);
+      if (pocket) pocketWord = words[words.length - 1];
+    }
+
+    // Description: remove amount and pocket references
+    let note = text
+      .replace(/(\d+(?:[.,]\d+)?)\s*(rb|k|jt|juta|ribu|rebu|rban)\b/gi, '')
+      .replace(/(\d+(?:\.\d+)+)/g, '')
+      .replace(/(\d+)/g, '')
+      .replace(/(dari|pake|pakai|via)\s+\w+/gi, '')
+      .replace(pocketWord ? new RegExp(`\\s${pocketWord}\\s*$`, 'i') : /$^/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    // Require meaningful note (not just category)
+    // If note is empty or only category, it's likely not a real expense
+    if (!note || note.length < 2) {
+      return null;
+    }
+
+    const category = detectCategory(text);
+
+    return {
+      type: 'expense',
+      pocket: pocket || null,
+      amount,
+      category,
+      note: note || category
+    };
+  }
+
+  return null;
+};
+
+// Main parser function - returns action object or array of actions
+export const parseMessage = (text, knownPockets = []) => {
+  if (!text || text.trim().length === 0) {
+    return null;
+  }
+
+  const lowerText = text.toLowerCase().trim();
+
+  // Check adjustment FIRST (before skipCommands)
+  for (const kw of ['koreksi saldo', 'edit saldo', 'atur saldo', 'set saldo']) {
+    if (lowerText.startsWith(kw)) {
+      const rest = text.slice(kw.length).trim();
+      const parts = rest.split(/\s+/);
+      if (parts.length >= 2) {
+        return {
+          type: 'adjustment',
+          pocket: parts[0].toLowerCase(),
+          amount: parseAmount(parts[1]) || 0
+        };
+      }
+    }
+  }
+
+  // Split by command separators: ; , lalu, then, dan
+  const commands = splitCommands(text);
+
+  // If multiple commands, parse each. A piece that means nothing alone
+  // ("beli", "berapa", "makan bakso") is glued onto the next piece.
+  if (commands.length > 1) {
+    const actions = [];
+    let carry = '';
+    for (const cmd of commands) {
+      const piece = carry ? `${carry} ${cmd}` : cmd;
+      const parsed = parseSingleCommand(piece, knownPockets);
+      if (parsed) {
+        actions.push(parsed);
+        carry = '';
+      } else {
+        carry = piece;
+      }
+    }
+    if (actions.length === 0) return parseSingleCommand(text, knownPockets);
+    return actions.length === 1 ? actions[0] : actions;
+  }
+
+  // Single command
+  return parseSingleCommand(text, knownPockets);
+};
+
+// Parse command with arguments (for exact command matching)
+export const parseCommand = (text) => {
+  const lowerText = text.toLowerCase().trim();
+
+  if (helpKeywords.some(k => lowerText === k)) return { command: 'help' };
+  if (['undo', 'urungkan', 'salah', 'eh salah'].includes(lowerText)) return { command: 'undo' };
+  if (lowerText === 'budget' || lowerText.startsWith('budget ') || lowerText.startsWith('anggaran')) {
+    return { command: 'budget', args: lowerText.replace(/^(budget|anggaran)/, '').trim() };
+  }
+  if (lowerText.startsWith('rekap')) return { command: 'rekap', args: lowerText.replace('rekap', '').trim() };
+  if (lowerText.startsWith('hari') || lowerText === 'today') return { command: 'today' };
+  if (cekSaldoKeywords.some(k => lowerText === k || lowerText.startsWith(k + ' '))) {
+    const pocket = lowerText.replace(/cek saldo|saldo|lihat saldo|balance/gi, '').trim();
+    return { command: 'cek_saldo', pocket: pocket || null };
+  }
+  const isAdjustment = adjustmentKeywords.some(k => k.includes('saldo') && lowerText.startsWith(k));
+  if (!isAdjustment && koreksiKeywords.some(k => lowerText === k || lowerText.startsWith(k + ' '))) {
+    return { command: 'koreksi', args: lowerText.replace(/koreksi|edit|ubah|perbaiki/gi, '').trim() };
+  }
+  if (lowerText === 'hapus' || lowerText === 'delete') return { command: 'hapus', id: null };
+  if (hapusKeywords.some(k => lowerText.startsWith(k + ' '))) {
+    const id = lowerText.replace(/hapus|delete|remove|batalkan/gi, '').trim();
+    return { command: 'hapus', id: parseInt(id) || null };
+  }
+
+  return null;
+};

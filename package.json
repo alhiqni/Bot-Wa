@@ -1,0 +1,27 @@
+{
+  "name": "expense-wa-bot",
+  "version": "2.0.0",
+  "description": "WhatsApp bot untuk pencatatan pengeluaran harian",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test": "node test/parser.test.js"
+  },
+  "keywords": [
+    "whatsapp",
+    "expense",
+    "bot"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "dayjs": "^1.11.13",
+    "qrcode-terminal": "^0.12.0",
+    "sqlite": "^5.1.1",
+    "sqlite3": "^6.0.1",
+    "tesseract.js": "^7.0.0"
+  }
+}
