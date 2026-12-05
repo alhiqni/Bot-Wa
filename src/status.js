@@ -61,6 +61,7 @@ const page = `<!doctype html>
   <div class="box">Pesan diproses<b id="count">0</b></div>
   <div class="box">AI Gemini<b id="gemini">-</b></div>
 </div>
+<div id="pendingnote" class="note" style="display:none;background:#854d0e;font-size:16px"></div>
 <h2 style="font-size:17px;margin:20px 0 4px">👥 Nomor yang chat ke bot</h2>
 <div id="ownernote" class="note" style="display:none">Akun pemilik (data lama) belum terhubung ke nomor. Chat ke bot dari nomormu, jawab namanya, lalu klik <b>👑 Ini nomorku</b> di baris nomormu.</div>
 <table class="users"><tbody id="users"><tr><td class="muted">Memuat…</td></tr></tbody></table>
@@ -87,6 +88,12 @@ async function loadUsers(){
   try{
     const d=await (await fetch('/users.json')).json();
     document.getElementById('ownernote').style.display=d.ownerNeedsLink?'block':'none';
+    // New numbers only show up here (no WhatsApp message to the owner), so make them hard to miss
+    const waiting=d.users.filter(u=>u.status==='pending');
+    const pn=document.getElementById('pendingnote');
+    pn.style.display=waiting.length?'block':'none';
+    pn.innerHTML='🔔 <b>'+waiting.length+' nomor menunggu persetujuan:</b> '+waiting.map(u=>esc(u.label)).join(', ')+'. Setujui atau blokir di daftar bawah.';
+    document.title=(waiting.length?'('+waiting.length+') ':'')+'Bot Keuangan WA';
     const rows=d.users.map(u=>{
       const b=[];
       if(d.ownerNeedsLink&&u.status==='pending')b.push(btn('gold',u.id,'owner','👑 Ini nomorku'));
@@ -131,7 +138,7 @@ const json = (res, code, data) => {
 const trustedPost = (req) => req.method === 'POST' && req.headers['x-bot-admin'] === '1' &&
   (!req.headers.origin || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.origin));
 
-export const startStatusServer = (port = Number(process.env.PORT) || 3000) => {
+export const startStatusServer = (port = Number(process.env.PORT || 3000)) => {
   http.createServer(async (req, res) => {
     const userAction = req.url.match(/^\/users\/(\d+)\/(approve|block|unblock|owner)$/);
     if (req.url === '/status.json') {

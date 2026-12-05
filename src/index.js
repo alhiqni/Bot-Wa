@@ -44,7 +44,6 @@ import {
   getUserByJid,
   getUserById,
   getActiveUsers,
-  getAdmins,
   createUser,
   touchUser,
   setUserName,
@@ -163,9 +162,9 @@ const getSession = (userId) => {
 const executeAction = async (action, data) => {
   let ids = [];
   switch (action) {
-    case 'expense': ids = [(await addExpense(data.note, data.amount, data.category, data.pocketId)).id]; break;
-    case 'income': ids = [(await addIncome(data.note, data.amount, data.sumber, data.pocketId)).id]; break;
-    case 'transfer': ids = [(await addTransfer(data.note, data.amount, data.fromPocketId, data.toPocketId)).out.id]; break;
+    case 'expense': ids = [(await addExpense(data.note, data.amount, data.category, data.pocketId, data.date)).id]; break;
+    case 'income': ids = [(await addIncome(data.note, data.amount, data.sumber, data.pocketId, data.date)).id]; break;
+    case 'transfer': ids = [(await addTransfer(data.note, data.amount, data.fromPocketId, data.toPocketId, data.date)).out.id]; break;
     case 'adjustment': ids = [(await addAdjustment(data.note || '', data.amount, data.pocketId)).id]; break;
     case 'setup_pocket': await createPocket(data.name, data.balance); break;
     case 'delete': await deleteTransaction(data.id); break;
@@ -187,6 +186,14 @@ const short = (n) => {
 };
 
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
+
+// "2026-12-03" -> "Rabu, 3/12" ("Hari ini" / "Kemarin" when it is)
+const dayLabel = (date) => {
+  const d = dayjs(date), today = dayjs();
+  if (d.isSame(today, 'day')) return 'Hari ini';
+  if (d.isSame(today.subtract(1, 'day'), 'day')) return `Kemarin, ${d.format('D/M')}`;
+  return `${['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'][d.day()]}, ${d.format('D/M')}${d.year() !== today.year() ? `/${d.year()}` : ''}`;
+};
 const bar = (pct, width = 10) => '█'.repeat(Math.min(width, Math.round(pct / 100 * width))) + '░'.repeat(Math.max(0, width - Math.round(pct / 100 * width)));
 
 const categoryEmoji = { makanan: '🍽', transport: '🛵', belanja: '🛍', tagihan: '🧾', kesehatan: '💊', hiburan: '🎬', pendidikan: '📚', lain: '📦' };
@@ -253,6 +260,7 @@ const quickSave = async (sock, from, session, action, data, pocket) => {
     ]);
     response += `\n💳 Saldo ${pocket.name.toUpperCase()} sekarang ${formatRupiah(fresh.balance)}`;
   }
+  if (data.date) response += `\n📅 Dicatat untuk ${dayLabel(data.date)}`;
   if (data.autoPocket) response += `\n_(pakai pocket terakhir: ${pocket.name.toUpperCase()}, sebut pocket lain kalau beda)_`;
   response += `\n\nSalah? Balas *undo* ↩️`;
 
@@ -949,7 +957,7 @@ const handleStrukConfirmation = async (sock, from, userId, body, session) => {
     const ids = [];
     for (const exp of expenses) {
       try {
-        ids.push((await addExpense(exp.name, exp.amount, exp.category || 'lain', pocketId)).id);
+        ids.push((await addExpense(exp.name, exp.amount, exp.category || 'lain', pocketId, exp.date)).id);
         saved++;
       } catch (error) {
         console.error('Save expense error:', error);
@@ -1062,7 +1070,16 @@ const handleIncomingMessage = async (sock, msg, body) => {
   const ai = fixedShape ? null : await understandText(body, pocketNames, await getSetting('last_pocket'));
   if (ai?.actions.length) {
     console.log(`🤖 Gemini: "${body}" ->`, JSON.stringify(ai.actions));
-    parsed = ai.actions.length === 1 ? ai.actions[0] : ai.actions;
+    // A date in the future or over a year ago is more likely a misread than real: ask instead of saving it
+    const odd = ai.actions.filter(a => a.badDate);
+    if (odd.length) {
+      await sock.sendMessage(from, {
+        text: `📅 Tanggal yang ini kayaknya salah (di masa depan atau lebih dari setahun lalu), jadi belum aku catat:\n\n${odd.map(a => `• ${a.note || a.type} ${short(a.amount)} (${a.badDate})`).join('\n')}\n\nKirim ulang item itu dengan tanggal yang benar ya.`
+      });
+    }
+    const good = ai.actions.filter(a => !a.badDate);
+    if (!good.length) return;
+    parsed = good.length === 1 ? good[0] : good;
   } else if (ai?.reply) {
     await sock.sendMessage(from, { text: ai.reply });
     return;
@@ -1138,10 +1155,20 @@ const handleMultiple = async (sock, from, actions, pockets, session) => {
     let response = onePocket
       ? pick([`✅ Sip, ${items.length} catatan masuk dari ${onePocket}!`, `✅ Beres! ${items.length} item dicatat dari ${onePocket}.`, `✅ Noted semua, ${items.length} item dari ${onePocket} 👌`]) + '\n\n'
       : pick([`✅ Beres! Aku catat ${items.length} transaksi:`, `✅ Siap, ${items.length} transaksi udah masuk:`]) + '\n\n';
-    items.forEach(item => {
-      response += describe(item) + (onePocket || item.type === 'transfer' ? '' : ` (${item.pocketName.toUpperCase()})`) + '\n';
-    });
-    const total = items.reduce((sum, i) => sum + (i.type === 'expense' ? i.amount : 0), 0);
+    const line = (item) => describe(item) + (onePocket || item.type === 'transfer' ? '' : ` (${item.pocketName.toUpperCase()})`) + '\n';
+    const spent = (list) => list.reduce((sum, i) => sum + (i.type === 'expense' ? i.amount : 0), 0);
+    if (items.some(i => i.date)) {
+      // A story over several days: group by day, oldest first, with what went out that day
+      const today = dayjs().format('YYYY-MM-DD');
+      const days = [...new Set(items.map(i => i.date || today))].sort();
+      for (const day of days) {
+        const list = items.filter(i => (i.date || today) === day);
+        response += `📅 *${dayLabel(day)}*${spent(list) ? ` · keluar ${short(spent(list))}` : ''}\n${list.map(line).join('')}\n`;
+      }
+    } else {
+      items.forEach(item => { response += line(item); });
+    }
+    const total = spent(items);
     if (total) response += `\nTotal keluar: *${formatRupiah(total)}*`;
     for (const name of touched) {
       const fresh = await getPocketByName(name);
@@ -1164,7 +1191,7 @@ const handleMultiple = async (sock, from, actions, pockets, session) => {
     pockets = await getAllPockets();
     response += `\n❓ Bayar pakai pocket apa? Balas nama pocketnya ya (atau *batal*)\n${formatPocketList(pockets)}`;
     session.step = 'confirm_struk';
-    session.data = { expenses: missing.map(t => ({ name: t.note, amount: t.amount, category: t.category })), pocketId: null };
+    session.data = { expenses: missing.map(t => ({ name: t.note, amount: t.amount, category: t.category, date: t.date })), pocketId: null };
     await sock.sendMessage(from, { text: response });
     await sendPoll(sock, from, 'Pakai pocket apa?', pockets.map(p => p.name));
     return;
@@ -1756,7 +1783,7 @@ status.onUserAction = async (id, action) => {
   return { ok: Boolean(await changeUserStatus(currentSock, user, map[action])) };
 };
 
-// A number that is not active yet: ask for a nickname once, then tell the admins
+// A number that is not active yet: ask for a nickname once, then it waits on the status page
 const handlePendingUser = async (sock, user, text) => {
   if (user.name) return; // already asked; waiting for the admin, stay quiet
   const name = text.replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim();
@@ -1766,12 +1793,8 @@ const handlePendingUser = async (sock, user, text) => {
   }
   await setUserName(user.id, name);
   await sock.sendMessage(user.jid, { text: `Salam kenal, *${name}*! 🙌 Akunmu (${userCode(user)}) lagi nunggu persetujuan pemilik bot. Nanti aku kabarin ya.` });
-  for (const admin of await getAdmins()) {
-    await sock.sendMessage(admin.jid, {
-      text: `🆕 ${describeUser({ ...user, name })} mau pakai bot.\nBalas *setujui ${userCode(user)}* atau *blokir ${userCode(user)}*, atau buka halaman status bot.`
-    });
-  }
-  console.log(`🆕 Akun baru menunggu persetujuan: ${userCode(user)} ${name}`);
+  // The owner approves on the status page (localhost:3000), not in WhatsApp
+  console.log(`🆕 Akun baru menunggu persetujuan di halaman status: ${userCode(user)} ${name}`);
 };
 
 const sentToday = new Set();

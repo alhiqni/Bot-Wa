@@ -7,7 +7,7 @@ import path from 'path';
 
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-story-'));
 process.env.BOT_NO_START = '1';
-process.env.PORT = '0';
+process.env.PORT = '0'; // any free port
 process.env.GEMINI_API_KEY = 'test';
 
 let geminiDown = false;

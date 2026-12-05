@@ -265,9 +265,10 @@ export const deletePocket = async (id) => {
 
 // Add transaction (generic)
 export const addTransaction = async (data) => {
+  // data.date (YYYY-MM-DD) back-dates it: "kemarin makan 20rb"
   const now = dayjs();
-  const createdAt = now.format('YYYY-MM-DD HH:mm:ss');
-  const createdDate = now.format('YYYY-MM-DD');
+  const createdDate = data.date || now.format('YYYY-MM-DD');
+  const createdAt = `${createdDate} ${now.format('HH:mm:ss')}`;
 
   const result = await db.run(`
     INSERT INTO transactions (user_id, type, note, amount, category, sumber, pocket_id, pocket_to_id, reference_id, created_at, created_date)
@@ -284,29 +285,31 @@ export const addTransaction = async (data) => {
 };
 
 // Add expense
-export const addExpense = async (note, amount, category, pocketId) => {
+export const addExpense = async (note, amount, category, pocketId, date) => {
   return await addTransaction({
     type: 'expense',
     note,
     amount: -Math.abs(amount), // negative for expense
     category,
-    pocketId
+    pocketId,
+    date
   });
 };
 
 // Add income
-export const addIncome = async (note, amount, sumber, pocketId) => {
+export const addIncome = async (note, amount, sumber, pocketId, date) => {
   return await addTransaction({
     type: 'income',
     note,
     amount: Math.abs(amount), // positive for income
     sumber,
-    pocketId
+    pocketId,
+    date
   });
 };
 
 // Add transfer
-export const addTransfer = async (note, amount, fromPocketId, toPocketId) => {
+export const addTransfer = async (note, amount, fromPocketId, toPocketId, date) => {
   const absAmount = Math.abs(amount);
 
   // Outgoing transaction (negative)
@@ -315,7 +318,8 @@ export const addTransfer = async (note, amount, fromPocketId, toPocketId) => {
     note: `Transfer ke ${(await getPocketById(toPocketId))?.name || 'pocket'}: ${note}`,
     amount: -absAmount,
     pocketId: fromPocketId,
-    pocketToId: toPocketId
+    pocketToId: toPocketId,
+    date
   });
 
   // Incoming transaction (positive) - separate record for proper accounting
@@ -325,7 +329,8 @@ export const addTransfer = async (note, amount, fromPocketId, toPocketId) => {
     amount: absAmount,
     pocketId: toPocketId,
     pocketToId: fromPocketId,
-    referenceId: outResult.id
+    referenceId: outResult.id,
+    date
   });
 
   // Update reference_id on outgoing
@@ -560,7 +565,6 @@ export const getUserByJid = async (jid) => db.get('SELECT * FROM users WHERE jid
 export const getUserById = async (id) => db.get('SELECT * FROM users WHERE id = ?', id);
 export const getUsers = async () => db.all("SELECT * FROM users ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, id");
 export const getActiveUsers = async () => db.all("SELECT * FROM users WHERE status = 'active' AND jid IS NOT NULL ORDER BY id");
-export const getAdmins = async () => db.all("SELECT * FROM users WHERE role = 'admin' AND status = 'active' AND jid IS NOT NULL");
 
 // First message from a number: a pending account without a nickname yet
 export const createUser = async (jid, waName, phone) => {

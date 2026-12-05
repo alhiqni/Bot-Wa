@@ -10,7 +10,7 @@ import { open } from 'sqlite';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-accounts-'));
 process.env.DATA_DIR = dir;
 process.env.BOT_NO_START = '1';
-process.env.PORT = '0';
+process.env.PORT = '0'; // any free port
 delete process.env.GEMINI_API_KEY;
 
 // An old database, as it was before accounts existed
@@ -71,7 +71,7 @@ check('pemilik bisa nyatat ke pocket lamanya', (await pocketsOf(ALANA)).uangmaka
 // A second number signs up; the admin is told and approves from WhatsApp
 await say(DAKA, 'halo', 'DAKA');
 await say(DAKA, 'Daka');
-check('admin dikabari ada nomor baru', /Daka.*mau pakai bot/s.test(lastTo(ALANA)) && /setujui U00\d/.test(lastTo(ALANA)));
+check('nomor baru tidak dikirim ke WA pemilik (cukup di halaman status)', !to(ALANA).some(t => /mau pakai bot/.test(t)) && (await userOf(DAKA)).name === 'Daka');
 const before = to(DAKA).length;
 await say(DAKA, 'saldo');
 check('nomor yang menunggu tidak dibalas', to(DAKA).length === before);
