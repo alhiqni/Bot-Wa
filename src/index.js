@@ -48,6 +48,7 @@ import {
   touchUser,
   setUserName,
   setUserStatus,
+  setUserJid,
   linkOwner,
   findUsers,
   getUsers
@@ -1428,6 +1429,7 @@ async function startBot(retryCount = 0) {
       isConnected = true;
       isLoggedIn = true;
       console.log('✅ Bot siap! Menunggu pesan...');
+      if (testRecapTarget) sendTestRecaps(sock, testRecapTarget);
     }
 
     if (connection === 'close') {
@@ -1535,6 +1537,11 @@ const safeHandle = async (sock, msg, work) => {
     // Every number has its own account; new ones give a nickname and wait for the admin
     const phone = phoneOf(msg);
     let user = await getUserByJid(jid);
+    if (!user && phone) {
+      // A number added by phone (seeded / earlier chat id): attach this chat id to it
+      user = (await getUsers()).find(u => u.phone === phone && u.jid !== jid) || null;
+      if (user) user = await setUserJid(user.id, jid);
+    }
     if (!user) {
       user = await createUser(jid, msg.pushName, phone);
       await sock.sendMessage(jid, { text: `Halo! 👋 Aku bot pencatat keuangan.\nBiar aku kenal, kamu mau dipanggil siapa?` });
@@ -1841,9 +1848,47 @@ setInterval(async () => {
   if (sentToday.size > 50) sentToday.clear();
 }, 60 * 1000);
 
+// ==================== TEST RUN ====================
+// node src/index.js --kirim-tes-rekap 08xxxx : connect, send every recap feature to that registered number once, then quit.
+const testArg = process.argv.indexOf('--kirim-tes-rekap');
+const testRecapTarget = testArg > 0 ? process.argv[testArg + 1] : null;
+
+const sendTestRecaps = async (sock, target) => {
+  const phone = String(target).replace(/\D/g, '').replace(/^0/, '62');
+  const user = (await getUsers()).find(u => u.phone === phone);
+  if (!user?.jid || user.status !== 'active') {
+    console.error(`❌ Tes rekap: nomor ${target} belum terdaftar/aktif di database.`);
+    process.exit(1);
+  }
+  const jid = user.jid, session = getSession(jid);
+  const steps = [
+    ['intro', () => sock.sendMessage(jid, { text: `🧪 *Tes otomatis fitur rekap* untuk ${displayName(user)}.\nBerikut semua rekap dari data kamu, satu per satu.` })],
+    ['saldo', () => handleCommand(sock, jid, { command: 'cek_saldo', pocket: null }, session)],
+    ['saldo 1 pocket', () => handleCommand(sock, jid, { command: 'cek_saldo', pocket: 'uang makan' }, session)],
+    ['hari ini', () => handleCommand(sock, jid, { command: 'today' }, session)],
+    ['7 hari terakhir', async () => sock.sendMessage(jid, { text: await weeklyReport(dayjs(), { rolling: true }) })],
+    ['laporan Senin', async () => sock.sendMessage(jid, { text: await weeklyReport(dayjs()) })],
+    ['rekap bulan ini', () => handleCommand(sock, jid, { command: 'rekap', args: '' }, session)],
+    ['rekap bulan lalu', () => handleCommand(sock, jid, { command: 'rekap', args: `${dayjs().subtract(1, 'month').month() + 1} ${dayjs().subtract(1, 'month').year()}` }, session)],
+    ['budget', () => handleCommand(sock, jid, { command: 'budget', args: '' }, session)]
+  ];
+  console.log(`🧪 Tes rekap ke ${userCode(user)} ${displayName(user)} (${steps.length} pesan)`);
+  for (const [name, run] of steps) {
+    try {
+      await asUser(user.id, run);
+      console.log(`🧪 ✅ ${name}`);
+    } catch (error) {
+      console.error(`🧪 ❌ ${name}: ${error.message}`);
+    }
+    await sleep(rand(3000, 6000));
+  }
+  console.log('🧪 Tes rekap selesai, bot dimatikan.');
+  setTimeout(() => process.exit(0), 3000);
+};
+
 // Tests import this file with BOT_NO_START=1 to drive handleIncomingMessage without WhatsApp
 if (!process.env.BOT_NO_START) {
   console.log('\n⏳ Menunggu QR Code...');
   await startBot();
 }
-export { handleIncomingMessage, safeHandle };
+export { handleIncomingMessage, safeHandle, sendTestRecaps };

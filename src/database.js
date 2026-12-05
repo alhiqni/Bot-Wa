@@ -578,6 +578,10 @@ export const touchUser = async (id, waName, phone) =>
     dayjs().format('YYYY-MM-DD HH:mm:ss'), waName || null, phone || null, id);
 
 export const setUserName = async (id, name) => db.run('UPDATE users SET name = ? WHERE id = ?', name, id);
+export const setUserJid = async (id, jid) => {
+  await db.run('UPDATE users SET jid = ? WHERE id = ?', jid, id);
+  return getUserById(id);
+};
 export const setUserStatus = async (id, status) => db.run("UPDATE users SET status = ? WHERE id = ? AND role != 'admin'", status, id);
 
 // The owner account from the migration has no number yet: give it this pending account's number, and drop the pending one
