@@ -66,5 +66,21 @@ check('ganti nama pocket', (await db.getPocketByName('uang makan harian'))?.bala
 await say('bakso 15k dari uang makan harian');
 check('pakai pocket yang baru diganti nama', (await db.getPocketByName('uangmakanharian'))?.balance === 475000);
 
+// "kirim rekap mingguan ke <nama/nomor>": exactly one report to that chat, confirmation to the sender
+const sent = [];
+sock.onWhatsApp = async (phone) => [{ exists: true, jid: `${phone}@s.whatsapp.net` }];
+const realSend = sock.sendMessage;
+sock.sendMessage = async (jid, c) => { sent.push([jid, c.text || '']); return realSend(jid, c); };
+await db.touchChat('999@lid', 'DAKA');
+await say('kirim rekap mingguan ke daka');
+check('rekap ke nama: 1 pesan ke DAKA, berisi laporan', sent.filter(([j]) => j === '999@lid').length === 1 && /Laporan 7 hari terakhir/.test(sent.find(([j]) => j === '999@lid')[1]));
+check('rekap ke nama: pengirim dapat konfirmasi', sent.some(([j, t]) => j === '1@s.whatsapp.net' && /udah aku kirim ke daka/.test(t)));
+sent.length = 0;
+await say('kirim rekap mingguan ke 0812-3456-789');
+check('rekap ke nomor: 0812 jadi 62812', sent.filter(([j]) => j === '628123456789@s.whatsapp.net').length === 1);
+sent.length = 0;
+await say('kirim rekap mingguan ke budi');
+check('nama tak dikenal: tidak kirim apa pun ke orang lain', sent.every(([j]) => j === '1@s.whatsapp.net'));
+
 console.log(failed ? `⚠️ ${failed} gagal` : '🎉 Semua lulus');
 process.exit(failed ? 1 : 0);

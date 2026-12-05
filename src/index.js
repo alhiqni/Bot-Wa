@@ -39,6 +39,7 @@ import {
   getBudgets,
   getExpenseByCategory,
   touchChat,
+  findChatsByName,
   getChats
 } from './database.js';
 import { parseMessage, parseCommand, parseAmount, detectCategory, matchPocket, parseRename } from './parser.js';
@@ -1020,6 +1021,10 @@ const handleIncomingMessage = async (sock, msg, body) => {
 
   // Short exact commands ("undo", "saldo gopay", "rekap nov") skip Gemini; a longer message that only
   // happens to start with one ("Hari ini rame banget...") is a story and goes to Gemini below
+  // "kirim rekap mingguan ke DAKA" / "... ke 0812xxxx": one report to another chat
+  const sendTo = body.trim().match(/^kirim(?:kan)?\s+(?:rekap|laporan)(?:\s+(?:mingguan|minggu ini|seminggu|7 hari))?\s+ke\s+(.+)$/i);
+  if (sendTo) return sendWeeklyReportTo(sock, from, sendTo[1].trim(), session);
+
   const rename = parseRename(body);
   const command = rename ? { command: 'rename_pocket', ...rename }
     : (!geminiEnabled() || body.trim().split(/\s+/).length <= 4) && parseCommand(body);
@@ -1475,7 +1480,7 @@ const safeHandle = async (sock, msg, work) => {
     await sock.readMessages([msg.key]).catch(() => {});
     await sleep(rand(800, 2500));
     const known = (await getChats()).includes(jid);
-    await touchChat(jid);
+    await touchChat(jid, msg.pushName);
     if (!known) {
       await sock.sendMessage(jid, { text: `Halo! 👋 Aku bot pencatat keuangan.\nCukup chat kayak ngobrol, misal *makan siang 25rb cash*, nanti aku catat.\nKetik *help* buat lihat semua fitur.` });
     }
@@ -1581,9 +1586,11 @@ const handleBudget = async (sock, from, args) => {
 // ==================== REMINDERS & REPORTS ====================
 
 // Weekly report text: last week vs the week before, top categories, budgets
-const weeklyReport = async (today = dayjs()) => {
+// rolling: the 7 days up to today (for "kirim rekap mingguan"), otherwise last Monday-Sunday
+const weeklyReport = async (today = dayjs(), { rolling = false } = {}) => {
   const thisMonday = today.subtract((today.day() + 6) % 7, 'day').startOf('day');
-  const start = thisMonday.subtract(7, 'day'), end = thisMonday.subtract(1, 'day');
+  const start = rolling ? today.subtract(6, 'day').startOf('day') : thisMonday.subtract(7, 'day');
+  const end = rolling ? today : thisMonday.subtract(1, 'day');
   const prevStart = start.subtract(7, 'day'), prevEnd = start.subtract(1, 'day');
   const fmt = d => d.format('YYYY-MM-DD');
   const cats = await getExpenseByCategory(fmt(start), fmt(end));
@@ -1591,8 +1598,9 @@ const weeklyReport = async (today = dayjs()) => {
   const total = cats.reduce((s, c) => s + c.total, 0);
   const prevTotal = prev.reduce((s, c) => s + c.total, 0);
 
-  let text = `📅 *Laporan minggu lalu* (${start.format('D/M')} - ${end.format('D/M')})\n\n`;
-  if (total === 0) return text + 'Minggu lalu tidak ada pengeluaran tercatat. Hemat banget, atau lupa nyatat? 😄';
+  const label = rolling ? '7 hari terakhir' : 'minggu lalu';
+  let text = `📅 *Laporan ${label}* (${start.format('D/M')} - ${end.format('D/M')})\n\n`;
+  if (total === 0) return text + `${rolling ? 'Seminggu ini' : 'Minggu lalu'} tidak ada pengeluaran tercatat. Hemat banget, atau lupa nyatat? 😄`;
   text += `💸 Total keluar: *${formatRupiah(total)}*`;
   if (prevTotal > 0) {
     const change = Math.round((total - prevTotal) / prevTotal * 100);
@@ -1605,6 +1613,39 @@ const weeklyReport = async (today = dayjs()) => {
     text += `${categoryLabels[c.category] || c.category}: ${short(c.total)}${note}\n`;
   }
   return text;
+};
+
+// Find the chat for a name the bot has seen, or a phone number, then send it one weekly report
+const sendWeeklyReportTo = async (sock, from, target, session) => {
+  let jid = null;
+  const digits = target.replace(/[^\d]/g, '');
+  if (digits.length >= 9 && /^[\d\s+\-()]+$/.test(target)) {
+    const phone = digits.replace(/^0/, '62');
+    const [found] = await sock.onWhatsApp(phone).catch(() => []);
+    if (!found?.exists) {
+      await sock.sendMessage(from, { text: `❓ Nomor ${target} nggak ketemu di WhatsApp. Cek lagi nomornya ya.` });
+      return;
+    }
+    jid = found.jid;
+  } else {
+    const chats = await findChatsByName(target);
+    if (chats.length !== 1) {
+      await sock.sendMessage(from, {
+        text: chats.length
+          ? `❓ Ada ${chats.length} chat bernama ${target}. Kirim pakai nomornya aja ya, misal: *kirim rekap mingguan ke 08123456789*`
+          : `❓ Aku belum kenal ${target}. Kirim pakai nomornya ya, misal: *kirim rekap mingguan ke 08123456789*`
+      });
+      return;
+    }
+    jid = chats[0].jid;
+  }
+  if (jid === from) {
+    await sock.sendMessage(from, { text: await weeklyReport(dayjs(), { rolling: true }) });
+    return;
+  }
+  await sock.sendMessage(jid, { text: await weeklyReport(dayjs(), { rolling: true }) });
+  await react(sock, session, '📤');
+  await sock.sendMessage(from, { text: `📤 Sip, rekap 7 hari terakhir udah aku kirim ke ${target}.` });
 };
 
 const sentToday = new Set();

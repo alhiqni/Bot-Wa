@@ -70,6 +70,8 @@ export const initDb = async () => {
     CREATE TABLE IF NOT EXISTS budgets (category TEXT PRIMARY KEY, amount REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
   `);
+  // WhatsApp display name of each chat, so "kirim rekap ke DAKA" can find it (added later: migrate old databases)
+  if (!(await db.all('PRAGMA table_info(chats)')).some(c => c.name === 'name')) await db.exec('ALTER TABLE chats ADD COLUMN name TEXT');
 
   // Migrate old expenses data if exists
   await migrateOldData();
@@ -461,7 +463,13 @@ export const getExpenseByCategory = async (startDate, endDate) => db.all(`
   ORDER BY total DESC
 `, startDate, endDate);
 
-export const touchChat = async (jid) =>
-  db.run('INSERT INTO chats (jid, last_seen) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET last_seen = excluded.last_seen', jid, dayjs().format('YYYY-MM-DD HH:mm:ss'));
+export const touchChat = async (jid, name = null) =>
+  db.run(`INSERT INTO chats (jid, last_seen, name) VALUES (?, ?, ?)
+    ON CONFLICT(jid) DO UPDATE SET last_seen = excluded.last_seen, name = COALESCE(excluded.name, chats.name)`,
+  jid, dayjs().format('YYYY-MM-DD HH:mm:ss'), name || null);
+
+// Chats whose WhatsApp name is exactly this (case-insensitive)
+export const findChatsByName = async (name) =>
+  (await db.all('SELECT jid, name FROM chats WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))', name));
 
 export const getChats = async () => (await db.all('SELECT jid FROM chats')).map(r => r.jid);
