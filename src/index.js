@@ -1042,18 +1042,21 @@ const handleIncomingMessage = async (sock, msg, body) => {
 // Handle several parsed actions from one message
 const handleMultiple = async (sock, from, actions, pockets, session) => {
   const commands = actions.filter(a => a.type === 'command');
-  const txs = actions.filter(a => a.type !== 'command');
+  let txs = actions.filter(a => a.type !== 'command');
 
   for (const cmd of commands) await handleCommand(sock, from, cmd, session);
-  if (txs.length === 0) return;
   if (txs.length === 1) return handleParsed(sock, from, txs[0], pockets, session);
 
-  if (txs.some(t => !['expense', 'income'].includes(t.type))) {
+  // Expenses and income are saved together; transfers etc. need their own confirmation, so ask for them separately
+  const others = txs.filter(t => !['expense', 'income'].includes(t.type));
+  if (others.length) {
     await sock.sendMessage(from, {
-      text: '🙏 Transfer, koreksi saldo, dan setup pocket dikirim satu per satu ya.'
+      text: `🙏 Yang ini kirim terpisah ya biar aku bisa konfirmasi: ${others.map(t => t.type === 'transfer' ? `transfer ${t.fromPocket} ke ${t.toPocket} ${short(t.amount)}` : t.type.replace('_', ' ')).join(', ')}`
     });
-    return;
+    txs = txs.filter(t => !others.includes(t));
+    if (txs.length === 1) return handleParsed(sock, from, txs[0], pockets, session);
   }
+  if (txs.length === 0) return;
 
   // An item without a pocket uses the pocket named elsewhere in the same chat
   const sharedPocket = txs.find(t => t.pocket)?.pocket || await getSetting('last_pocket');

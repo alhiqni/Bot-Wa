@@ -63,6 +63,7 @@ Jenis action:
 - {"type":"command","command":"cek_saldo|rekap|today|undo|help|budget","args":"","pocket":""}
   (cek_saldo = tanya saldo, pocket diisi kalau tanya satu pocket; rekap = laporan bulanan, args mis. "nov 2026"; today = pengeluaran hari ini; undo = batalkan catatan terakhir; budget = lihat/atur anggaran, args mis. "makanan 1jt")
 Aturan:
+- Pesan bisa berupa cerita panjang tentang harinya. Ambil SEMUA transaksi yang benar-benar terjadi (uang keluar, uang masuk, pindah saldo), abaikan bagian cerita lain, rencana, harga yang cuma disebut, atau uang milik orang lain.
 - Satu action per item. amount angka rupiah bulat tanpa titik.
 - item cukup nama barangnya (buang "aku habis", "lalu", "tadi").
 - Jika pocket disebut sekali untuk semua ("semua dari uangmakan"), isi pocket itu di setiap item.
