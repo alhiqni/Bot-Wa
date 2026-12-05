@@ -115,18 +115,21 @@ async function migrateOldData() {
 // ==================== POCKET FUNCTIONS ====================
 
 // Create new pocket
+// Pocket names are stored lowercase with single spaces; lookups ignore spaces ("uangmakan" = "uang makan")
+const pocketName = (name) => name.toLowerCase().replace(/\s+/g, ' ').trim();
+
 export const createPocket = async (name, initialBalance = 0) => {
   const now = dayjs().format('YYYY-MM-DD HH:mm:ss');
   const result = await db.run(
     'INSERT INTO pockets (name, balance, created_at, updated_at) VALUES (?, ?, ?, ?)',
-    name.toLowerCase(), initialBalance, now, now
+    pocketName(name), initialBalance, now, now
   );
-  return { id: result.lastID, name: name.toLowerCase(), balance: initialBalance };
+  return { id: result.lastID, name: pocketName(name), balance: initialBalance };
 };
 
 // Get pocket by name
 export const getPocketByName = async (name) => {
-  return await db.get('SELECT * FROM pockets WHERE name = ?', name.toLowerCase());
+  return await db.get("SELECT * FROM pockets WHERE REPLACE(name, ' ', '') = ?", pocketName(name).replace(/ /g, ''));
 };
 
 // Get pocket by ID
@@ -162,7 +165,7 @@ export const updatePocketName = async (id, newName) => {
   const now = dayjs().format('YYYY-MM-DD HH:mm:ss');
   return await db.run(
     'UPDATE pockets SET name = ?, updated_at = ? WHERE id = ?',
-    newName.toLowerCase(), now, id
+    pocketName(newName), now, id
   );
 };
 

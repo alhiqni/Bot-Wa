@@ -19,6 +19,7 @@ import {
   getPocketByName,
   getPocketById,
   getAllPockets,
+  updatePocketName,
   updatePocketBalance,
   addTransaction,
   addExpense,
@@ -40,7 +41,7 @@ import {
   touchChat,
   getChats
 } from './database.js';
-import { parseMessage, parseCommand, parseAmount, detectCategory, matchPocket } from './parser.js';
+import { parseMessage, parseCommand, parseAmount, detectCategory, matchPocket, parseRename } from './parser.js';
 import { extractTextFromImage, parseStrukText, parseIndonesianStruk } from './ocr.js';
 import dayjs from 'dayjs';
 
@@ -91,7 +92,8 @@ Halo! 👋 Aku asisten keuanganmu. Cukup chat seperti ngobrol biasa:
 • _koreksi saldo cash 480rb_
 • _batal_ (keluar dari pertanyaan bot)
 
-*💳 Pocket*: _setup pocket cash 500rb_
+*💳 Pocket*: _setup pocket uang makan 500rb_ · _ganti nama pocket uang makan jadi jajan_
+(nama pocket boleh beberapa kata)
 
 Angka: 50000 · 50rb · 50k · 1.5jt · 50.000
 `;
@@ -746,6 +748,24 @@ const handleCommand = async (sock, from, command, session) => {
       await sock.sendMessage(from, { text: response });
     }
 
+  } else if (cmd === 'rename_pocket') {
+    const pockets = await getAllPockets();
+    const pocket = await getPocketByName(matchPocket(command.from, pockets.map(p => p.name)) || command.from || '');
+    if (!pocket) {
+      await sock.sendMessage(from, { text: `❓ Pocket "${command.from}" nggak ketemu. Ini daftar pocket kamu:\n\n${formatPocketList(pockets)}` });
+      return;
+    }
+    const clash = await getPocketByName(command.to);
+    if (clash && clash.id !== pocket.id) {
+      await sock.sendMessage(from, { text: `⚠️ Udah ada pocket bernama ${clash.name.toUpperCase()}. Pilih nama lain ya.` });
+      return;
+    }
+    await updatePocketName(pocket.id, command.to);
+    const renamed = await getPocketById(pocket.id);
+    if (await getSetting('last_pocket') === pocket.name) await setSetting('last_pocket', renamed.name);
+    await react(sock, session, '✏️');
+    await sock.sendMessage(from, { text: `✏️ Sip, pocket ${pocket.name.toUpperCase()} sekarang namanya *${renamed.name.toUpperCase()}*. Saldonya tetap ${formatRupiah(renamed.balance)}.` });
+
   } else if (cmd === 'koreksi') {
     const transactions = await getRecentTransactions(10);
 
@@ -804,7 +824,7 @@ const handlePocketSelection = async (sock, from, userId, body, session) => {
   const typed = matchPocket(text, pockets.map(p => p.name)) || text;
   const pocket = pockets.find(p => p.name === typed);
 
-  if (!pocket && text.includes(' ')) {
+  if (!pocket && text.split(/\s+/).length > 4) {
     await sock.sendMessage(from, {
       text: `❌ Pocket "${text}" tidak ditemukan.\n` + formatPocketList(pockets) + '\n\nBalas nama pocket, atau *batal*.'
     });
@@ -1000,7 +1020,9 @@ const handleIncomingMessage = async (sock, msg, body) => {
 
   // Short exact commands ("undo", "saldo gopay", "rekap nov") skip Gemini; a longer message that only
   // happens to start with one ("Hari ini rame banget...") is a story and goes to Gemini below
-  const command = (!geminiEnabled() || body.trim().split(/\s+/).length <= 4) && parseCommand(body);
+  const rename = parseRename(body);
+  const command = rename ? { command: 'rename_pocket', ...rename }
+    : (!geminiEnabled() || body.trim().split(/\s+/).length <= 4) && parseCommand(body);
   if (command) {
     await handleCommand(sock, from, command, session);
     return;
@@ -1011,7 +1033,9 @@ const handleIncomingMessage = async (sock, msg, body) => {
   const pocketNames = pockets.map(p => p.name);
   // Gemini reads every free-form message first; the regex parser is the fallback when Gemini is off, errors or hits its limit
   let parsed = null;
-  const ai = await understandText(body, pocketNames, await getSetting('last_pocket'));
+  // Setup pocket / koreksi saldo have a fixed shape: the regex handles them exactly, no need to spend Gemini quota
+  const fixedShape = /^(setup pocket|buat pocket|tambah pocket|daftar pocket|add pocket|koreksi saldo|edit saldo|atur saldo|set saldo)\b/i.test(body.trim());
+  const ai = fixedShape ? null : await understandText(body, pocketNames, await getSetting('last_pocket'));
   if (ai?.actions.length) {
     console.log(`🤖 Gemini: "${body}" ->`, JSON.stringify(ai.actions));
     parsed = ai.actions.length === 1 ? ai.actions[0] : ai.actions;

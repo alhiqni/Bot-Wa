@@ -54,5 +54,17 @@ geminiDown = true;
 await say('makan 20k, kopi 10k cash');
 check('Gemini limit: regex cadangan tetap mencatat', (await balances()).cash === 35000);
 
+// Multi-word pocket names (Gemini still down, so this is the regex path)
+replies.length = 0;
+await say('setup pocket dana senang senang 300rb');
+await say('ya');
+check('buat pocket beberapa kata', (await db.getPocketByName('dana senang senang'))?.balance === 300000);
+await say('nonton 50rb dari danasenang senang');
+check('pakai pocket beberapa kata, spasi beda', (await db.getPocketByName('dana senang senang'))?.balance === 250000);
+await say('ganti nama pocket uangmakan jadi uang makan harian');
+check('ganti nama pocket', (await db.getPocketByName('uang makan harian'))?.balance === 490000 && !(await db.getPocketByName('uangmakan')));
+await say('bakso 15k dari uang makan harian');
+check('pakai pocket yang baru diganti nama', (await db.getPocketByName('uangmakanharian'))?.balance === 475000);
+
 console.log(failed ? `⚠️ ${failed} gagal` : '🎉 Semua lulus');
 process.exit(failed ? 1 : 0);

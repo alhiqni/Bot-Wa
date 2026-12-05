@@ -60,6 +60,8 @@ Jenis action:
 - {"type":"expense","item":"batagor","amount":10000,"category":"makanan","pocket":"uangmakan"}
 - {"type":"income","item":"gaji desember","amount":5000000,"source":"gaji","pocket":"bri"}
 - {"type":"transfer","from":"bri","to":"gopay","amount":100000}
+- {"type":"setup_pocket","name":"dana darurat","balance":1000000}  (buat pocket baru)
+- {"type":"rename_pocket","from":"uang makan","to":"jajan harian"}  (ganti nama pocket)
 - {"type":"command","command":"cek_saldo|rekap|today|undo|help|budget","args":"","pocket":""}
   (cek_saldo = tanya saldo, pocket diisi kalau tanya satu pocket; rekap = laporan bulanan, args mis. "nov 2026"; today = pengeluaran hari ini; undo = batalkan catatan terakhir; budget = lihat/atur anggaran, args mis. "makanan 1jt")
 Aturan:
@@ -68,6 +70,7 @@ Aturan:
 - item cukup nama barangnya (buang "aku habis", "lalu", "tadi").
 - Setiap transaksi bisa pakai pocket berbeda. Tentukan pocket per item dari konteks ceritanya: "sisanya pakai cash" / "yang lain dari cash" berarti item yang belum punya pocket pakai cash; "dari gopay" setelah sebuah item berlaku untuk item itu.
 - Jika pocket disebut sekali untuk semua ("semua dari uangmakan"), isi pocket itu di setiap item.
+- Nama pocket bisa lebih dari satu kata ("uang makan", "dana senang senang"); spasi dan huruf besar tidak penting ("uangmakan" = "uang makan").
 - Nama pocket persis seperti di daftar; perbaiki salah ketik/huruf besar. Jika pocket yang disebut jelas tidak ada di daftar, tulis apa adanya. Jika tidak disebut, isi "".
 - "reply": hanya diisi jika actions kosong: balasan singkat, santai, ramah (pakai "aku"/"kamu") untuk obrolan biasa, atau pertanyaan balik singkat jika maksudnya kurang jelas (mis. nominalnya belum ada). Selain itu "".
 
@@ -76,7 +79,7 @@ Pesan: ${text}` }]);
 
   const pocketOf = (name) => {
     const p = String(name || '').toLowerCase().trim();
-    return p ? matchPocket(p, pocketNames) || p.split(/\s+/)[0] : null;
+    return p ? matchPocket(p, pocketNames) || p.replace(/\s+/g, ' ') : null;
   };
   const money = (n) => Math.round(Number(n));
   const actions = [];
@@ -90,6 +93,10 @@ Pesan: ${text}` }]);
         sumber: SOURCES.includes(a.source) ? a.source : 'lain', pocket: pocketOf(a.pocket) });
     } else if (a?.type === 'transfer' && amount > 0 && a.from && a.to) {
       actions.push({ type: 'transfer', fromPocket: pocketOf(a.from), toPocket: pocketOf(a.to), amount, note: `${a.from} ke ${a.to}` });
+    } else if (a?.type === 'setup_pocket' && String(a.name || '').trim()) {
+      actions.push({ type: 'setup_pocket', name: String(a.name).toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40), balance: Math.max(0, money(a.balance) || 0) });
+    } else if (a?.type === 'rename_pocket' && a.from && String(a.to || '').trim()) {
+      actions.push({ type: 'command', command: 'rename_pocket', from: pocketOf(a.from), to: String(a.to).toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40) });
     } else if (a?.type === 'command' && COMMANDS.includes(a.command)) {
       actions.push({ type: 'command', command: a.command, args: String(a.args || '').toLowerCase().trim(), pocket: pocketOf(a.pocket) });
     }
