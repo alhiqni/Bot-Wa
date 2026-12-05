@@ -1199,6 +1199,44 @@ const handleParsed = async (sock, from, parsed, pockets, session) => {
   }
 };
 
+// ==================== HUMAN-LIKE SENDING ====================
+// Fewer bot-like patterns = lower ban risk: every outgoing message waits in a per-chat queue,
+// shows "typing" for a time that grows with its length (plus jitter), and chats never get bursts.
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const rand = (min, max) => min + Math.random() * (max - min);
+const sendQueues = new Map();
+
+// About 30-40 chars per second, capped so long reports don't take minutes
+const typingMs = (content) => {
+  const text = content.text || content.caption || content.poll?.name || '';
+  return Math.min(1200 + text.length * 30, 8000) * rand(0.8, 1.25);
+};
+
+const humanize = (sock) => {
+  const rawSend = sock.sendMessage.bind(sock);
+  sock.sendMessage = (jid, content, options) => {
+    const job = async () => {
+      if (content.react) {
+        await sleep(rand(400, 1200));
+      } else {
+        await sock.sendPresenceUpdate('composing', jid).catch(() => {});
+        await sleep(typingMs(content));
+        await sock.sendPresenceUpdate('paused', jid).catch(() => {});
+      }
+      const sent = await rawSend(jid, content, options);
+      await sleep(rand(300, 800)); // small gap before the next message in this chat
+      return sent;
+    };
+    const next = (sendQueues.get(jid) || Promise.resolve()).catch(() => {}).then(job);
+    sendQueues.set(jid, next);
+    next.finally(() => { if (sendQueues.get(jid) === next) sendQueues.delete(jid); }).catch(() => {});
+    return next;
+  };
+};
+
+// Only answer real one-to-one chats: no groups, status, broadcast lists or channels
+const isPrivateChat = (jid = '') => !jid.endsWith('@g.us') && !jid.endsWith('@broadcast') && !jid.endsWith('@newsletter');
+
 // Main function with auto-reconnect
 async function startBot(retryCount = 0) {
   console.log(`🚀 Starting WhatsApp Expense Bot (Baileys)... ${retryCount > 0 ? `(Retry #${retryCount})` : ''}`);
@@ -1217,7 +1255,7 @@ async function startBot(retryCount = 0) {
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 60000,
     keepAliveIntervalMs: 10000,
-    markOnlineOnConnect: true,
+    markOnlineOnConnect: false, // stay 'offline' like a phone in a pocket; also keeps notifications on the phone
     syncFullHistory: false,
     maxMsgRetryCount: 5,
     // Retry options
@@ -1231,7 +1269,7 @@ async function startBot(retryCount = 0) {
       delayBetweenTriesMs: 500
     },
     // Important: handle offline messages
-    shouldIgnoreJid: (jid) => jid === 'status@broadcast',
+    shouldIgnoreJid: (jid) => !isPrivateChat(jid),
     // Lets WhatsApp re-send our polls if a phone asks for them again
     getMessage: async (key) => polls.get(key.id),
     // Skip offline messages initially
@@ -1239,6 +1277,7 @@ async function startBot(retryCount = 0) {
   });
 
   sock.ev.on('creds.update', saveCreds);
+  humanize(sock);
 
   let isConnected = false;
   let isLoggedIn = false;
@@ -1270,19 +1309,26 @@ async function startBot(retryCount = 0) {
       isConnected = false;
       status.state = 'offline';
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      // 401 logged out, 403 blocked/restricted, 440 opened elsewhere: retrying only looks more like a bot
+      const fatal = [DisconnectReason.loggedOut, DisconnectReason.forbidden, DisconnectReason.connectionReplaced].includes(statusCode);
 
-      console.log(`❌ Koneksi tertutup (code: ${statusCode}), reconnect: ${shouldReconnect}`);
+      console.log(`❌ Koneksi tertutup (code: ${statusCode}), reconnect: ${!fatal}`);
 
-      if (shouldReconnect) {
-        // Exponential backoff: 5s, 10s, 20s, 30s, 30s...
-        const delayMs = Math.min(5000 * Math.pow(2, retryCount), 30000);
-        console.log(`⏳ Reconnect dalam ${delayMs/1000} detik...`);
+      if (!fatal) {
+        // WhatsApp asks for a quick restart right after scanning the QR; otherwise back off 5s, 10s, 20s... up to 5 min
+        const delayMs = statusCode === DisconnectReason.restartRequired
+          ? 2000
+          : Math.min(5000 * 2 ** retryCount, 5 * 60 * 1000) * rand(0.8, 1.2);
+        console.log(`⏳ Reconnect dalam ${Math.round(delayMs / 1000)} detik...`);
         setTimeout(() => startBot(retryCount + 1), delayMs);
       } else {
         isLoggedIn = false;
         status.state = 'logged_out';
-        console.log('🔒 Logged out, hapus folder .baileys_auth untuk scan ulang');
+        console.log(statusCode === DisconnectReason.loggedOut
+          ? '🔒 Logged out, hapus folder .baileys_auth untuk scan ulang'
+          : statusCode === DisconnectReason.forbidden
+            ? '⛔ Nomor dibatasi/diblokir WhatsApp (403). Bot berhenti. Jangan dijalankan lagi sampai pembatasan selesai.'
+            : '📱 WhatsApp dibuka di tempat lain (440). Bot berhenti supaya tidak rebutan sesi. Jalankan ulang kalau perlu.');
       }
     }
   });
@@ -1301,8 +1347,9 @@ async function startBot(retryCount = 0) {
 
   // Handle messages
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return; // history sync / old messages: never reply to those
     for (const msg of messages) {
-      if (!msg.message || msg.key.fromMe) continue;
+      if (!msg.message || msg.key.fromMe || !isPrivateChat(msg.key.remoteJid)) continue;
 
       // A tap on one of our polls: decrypt the vote and handle it as if the option was typed
       if (msg.message.pollUpdateMessage) {
@@ -1348,9 +1395,11 @@ let currentSock = null;
 // Typing indicator, first-time welcome, status page counters and one shared error reply
 const safeHandle = async (sock, msg, work) => {
   const jid = msg.key.remoteJid;
-  if (jid.endsWith('@g.us')) return;
+  if (!isPrivateChat(jid)) return;
   try {
-    await sock.sendPresenceUpdate('composing', jid).catch(() => {});
+    // Read it first (blue ticks), then a short "reading" pause; typing is shown by sendMessage itself
+    await sock.readMessages([msg.key]).catch(() => {});
+    await sleep(rand(800, 2500));
     const known = (await getChats()).includes(jid);
     await touchChat(jid);
     if (!known) {
@@ -1366,8 +1415,6 @@ const safeHandle = async (sock, msg, work) => {
     } catch (sendErr) {
       console.error('❌ Failed to send error message:', sendErr);
     }
-  } finally {
-    sock.sendPresenceUpdate('paused', jid).catch(() => {});
   }
 };
 
@@ -1490,11 +1537,17 @@ const sentToday = new Set();
 const runOnce = async (key, job) => {
   if (sentToday.has(key)) return;
   sentToday.add(key);
+  await sleep(rand(0, 3 * 60 * 1000)); // not exactly on the minute every day
   try { await job(); } catch (error) { console.error('Pengingat gagal:', error.message); }
 };
 
+// Scheduled messages: start at a random minute, then one chat at a time with a pause between chats
 const broadcast = async (text) => {
-  for (const jid of await getChats()) await currentSock.sendMessage(jid, { text });
+  for (const jid of await getChats()) {
+    if (!isPrivateChat(jid)) continue;
+    await currentSock.sendMessage(jid, { text });
+    await sleep(rand(5000, 15000));
+  }
 };
 
 // Checked every minute: 21:00 daily nudge/summary, Monday 08:00 weekly report, 1st 08:00 monthly rekap
@@ -1518,8 +1571,10 @@ setInterval(async () => {
     await runOnce(`monthly-${day}`, async () => {
       const last = now.subtract(1, 'month');
       for (const jid of await getChats()) {
+        if (!isPrivateChat(jid)) continue;
         await currentSock.sendMessage(jid, { text: '🗓 Bulan baru! Ini rekap bulan lalu:' });
         await handleCommand(currentSock, jid, { command: 'rekap', args: `${last.month() + 1} ${last.year()}` }, getSession(jid));
+        await sleep(rand(5000, 15000));
       }
     });
   }
