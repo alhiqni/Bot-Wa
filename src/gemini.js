@@ -41,16 +41,22 @@ const ask = async (parts) => {
 
 const media = (buffer, mimeType) => ({ inline_data: { mime_type: mimeType, data: buffer.toString('base64') } });
 
-// Free text the regex parser didn't understand -> bot command string, or null if it isn't about money
+// Free text the regex parser didn't fully understand -> bot command string (several joined by "; "), or null
 export const interpretText = async (text, pocketNames) => {
   const out = await ask([{ text: `Kamu penerjemah untuk bot pencatat keuangan WhatsApp.
 ${BOT_FORMAT}
 Pocket yang ada: ${pocketNames.join(', ') || '(belum ada)'}.
-Ubah pesan pengguna di bawah menjadi perintah bot. Jika pesan bukan soal uang/keuangan, isi command dengan "".
-Balas JSON: {"command": "..."}
+Ubah pesan pengguna di bawah menjadi perintah bot, SATU perintah per transaksi (pesan bisa berisi banyak item, per baris atau dipisah koma).
+Catatan cukup nama barangnya saja (buang kata seperti "aku habis", "lalu", "tadi").
+Jika pocket disebut sekali untuk semua item ("semua dari uangmakan"), tulis "dari <pocket>" di setiap item.
+Pakai nama pocket persis seperti di daftar di atas; perbaiki salah ketik dan beda huruf besar/kecil. Kalau pocket yang disebut jelas tidak ada di daftar, tulis apa adanya.
+Jika pesan bukan soal uang/keuangan, kembalikan daftar kosong.
+Balas JSON: {"commands": ["...", "..."]}
 
 Pesan: ${text}` }]);
-  return out?.command?.trim() || null;
+  const commands = (Array.isArray(out?.commands) ? out.commands : [out?.command])
+    .map(c => String(c || '').trim()).filter(Boolean);
+  return commands.length ? commands.join('; ') : null;
 };
 
 // Photo of a receipt -> { store, items: [{ name, amount }], total } or null

@@ -100,6 +100,18 @@ for (const tc of testCases) {
   }
 }
 
+// Free-form multi-line chat with one pocket for everything, plus a typo'd pocket
+const freeForm = [
+  ['Aku habis makan batagor 10k\nBelu makan kucingan 30k\nLalu sarapan bubur ayam 10k\nSemua dari pocket uangmakan', [10000, 30000, 10000], 'uangmakan'],
+  ['bakso 15k dari uangmakn', [15000], 'uangmakan']
+];
+for (const [input, amounts, pocket] of freeForm) {
+  const out = [parseMessage(input, [...mockPockets, 'uangmakan'])].flat();
+  const ok = out.length === amounts.length && out.every((a, i) => a.type === 'expense' && a.amount === amounts[i] && a.pocket === pocket);
+  console.log(`${ok ? '✅' : '❌'} ${input.replace(/\n/g, ' | ')}`);
+  if (ok) passed++; else { failed++; console.log('   Actual:  ', JSON.stringify(out)); }
+}
+
 console.log('\n' + '='.repeat(50));
 console.log(`📊 RESULT: ${passed} passed, ${failed} failed`);
 console.log(failed === 0 ? '🎉 ALL TESTS PASSED!' : '⚠️ SOME TESTS FAILED');
