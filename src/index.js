@@ -998,8 +998,9 @@ const handleIncomingMessage = async (sock, msg, body) => {
     return;
   }
 
-  // Parse command
-  const command = parseCommand(body);
+  // Short exact commands ("undo", "saldo gopay", "rekap nov") skip Gemini; a longer message that only
+  // happens to start with one ("Hari ini rame banget...") is a story and goes to Gemini below
+  const command = (!geminiEnabled() || body.trim().split(/\s+/).length <= 4) && parseCommand(body);
   if (command) {
     await handleCommand(sock, from, command, session);
     return;
@@ -1039,72 +1040,91 @@ const handleIncomingMessage = async (sock, msg, body) => {
   await handleParsed(sock, from, parsed, pockets, session);
 };
 
-// Handle several parsed actions from one message
+// Handle several parsed actions from one message (a list, or a long story with mixed types and pockets)
 const handleMultiple = async (sock, from, actions, pockets, session) => {
   const commands = actions.filter(a => a.type === 'command');
   let txs = actions.filter(a => a.type !== 'command');
 
   for (const cmd of commands) await handleCommand(sock, from, cmd, session);
-  if (txs.length === 1) return handleParsed(sock, from, txs[0], pockets, session);
 
-  // Expenses and income are saved together; transfers etc. need their own confirmation, so ask for them separately
-  const others = txs.filter(t => !['expense', 'income'].includes(t.type));
+  // Koreksi saldo / setup pocket need their own confirmation
+  const others = txs.filter(t => !['expense', 'income', 'transfer'].includes(t.type));
   if (others.length) {
-    await sock.sendMessage(from, {
-      text: `🙏 Yang ini kirim terpisah ya biar aku bisa konfirmasi: ${others.map(t => t.type === 'transfer' ? `transfer ${t.fromPocket} ke ${t.toPocket} ${short(t.amount)}` : t.type.replace('_', ' ')).join(', ')}`
-    });
+    await sock.sendMessage(from, { text: `🙏 ${others.map(t => t.type.replace('_', ' ')).join(', ')} kirim terpisah ya biar bisa aku konfirmasi.` });
     txs = txs.filter(t => !others.includes(t));
-    if (txs.length === 1) return handleParsed(sock, from, txs[0], pockets, session);
   }
   if (txs.length === 0) return;
+  if (txs.length === 1) return handleParsed(sock, from, txs[0], pockets, session);
 
-  // An item without a pocket uses the pocket named elsewhere in the same chat
-  const sharedPocket = txs.find(t => t.pocket)?.pocket || await getSetting('last_pocket');
+  // An item without a pocket borrows one only when the chat names a single pocket ("makan 20k, kopi 10k cash");
+  // with several pockets in play we ask instead of guessing.
+  const named = [...new Set(txs.filter(t => t.type !== 'transfer' && t.pocket).map(t => t.pocket))];
+  const sharedPocket = named.length === 1 ? named[0] : named.length === 0 ? await getSetting('last_pocket') : null;
   const items = [];
+  const missing = [];
   for (const t of txs) {
-    const pocket = await getPocketByName(t.pocket || sharedPocket || '');
-    if (!pocket) {
-      // All expenses: keep them and ask once which pocket pays for everything
-      if (txs.every(x => x.type === 'expense')) {
-        let response = pick(['📝 Oke, aku tangkep ada', '📝 Siap, ada']) + ` ${txs.length} item nih:\n\n`;
-        txs.forEach(x => { response += `${categoryEmoji[x.category] || '💸'} ${x.note} ${short(x.amount)}\n`; });
-        response += `\nTotal: *${formatRupiah(txs.reduce((sum, x) => sum + x.amount, 0))}*\n\n`;
-        response += `❓ Semuanya bayar pakai pocket apa? Balas nama pocketnya ya (atau *batal*)\n${formatPocketList(pockets)}`;
-        session.step = 'confirm_struk';
-        session.data = { expenses: txs.map(x => ({ name: x.note, amount: x.amount, category: x.category })), pocketId: null };
-        await sock.sendMessage(from, { text: response });
-        await sendPoll(sock, from, 'Pakai pocket apa?', pockets.map(p => p.name));
-        return;
-      }
-      await sock.sendMessage(from, {
-        text: `❓ Pocket untuk *${t.note}* belum jelas atau belum ada.\nSebut pocketnya, misal: *makan 20k, kopi 10k cash*\n\n${formatPocketList(pockets)}`
-      });
-      return;
+    if (t.type === 'transfer') {
+      const fromP = await getPocketByName(t.fromPocket || '');
+      const toP = await getPocketByName(t.toPocket || '');
+      if (fromP && toP && fromP.id !== toP.id) {
+        items.push({ ...t, note: t.note || `${fromP.name} ke ${toP.name}`, fromPocketId: fromP.id, toPocketId: toP.id, fromName: fromP.name, toName: toP.name });
+      } else missing.push(t);
+      continue;
     }
-    items.push({ ...t, pocketId: pocket.id, pocketName: pocket.name });
+    const pocket = await getPocketByName(t.pocket || sharedPocket || '');
+    if (pocket) items.push({ ...t, pocketId: pocket.id, pocketName: pocket.name });
+    else missing.push(t);
   }
 
-  const ids = await executeAction('batch', { items });
-  await remember(from, ids, items[items.length - 1].pocketName);
+  const describe = (t) => t.type === 'transfer'
+    ? `🔄 transfer ${t.fromPocket || '?'} → ${t.toPocket || '?'} ${short(t.amount)}`
+    : `${t.type === 'income' ? '💰' : categoryEmoji[t.category] || '💸'} ${t.note} ${short(t.amount)}`;
 
-  const used = [...new Set(items.map(i => i.pocketName))];
-  const onePocket = used.length === 1 ? used[0].toUpperCase() : null;
-  let response = onePocket
-    ? pick([`✅ Sip, ${items.length} catatan masuk dari ${onePocket}!`, `✅ Beres! ${items.length} item dicatat dari ${onePocket}.`, `✅ Noted semua, ${items.length} item dari ${onePocket} 👌`]) + '\n\n'
-    : `✅ ${items.length} catatan sekaligus, beres!\n\n`;
-  items.forEach(item => {
-    const icon = item.type === 'income' ? '💰' : categoryEmoji[item.category] || '💸';
-    response += `${icon} ${item.note} ${short(item.amount)}${onePocket ? '' : ` (${item.pocketName.toUpperCase()})`}\n`;
-  });
-  const total = items.reduce((sum, i) => sum + (i.type === 'income' ? 0 : i.amount), 0);
-  if (total) response += `\nTotal keluar: *${formatRupiah(total)}*`;
-  for (const name of used) {
-    const fresh = await getPocketByName(name);
-    if (fresh) response += `\n💳 Sisa ${name.toUpperCase()}: ${formatRupiah(fresh.balance)}`;
+  if (items.length) {
+    const ids = await executeAction('batch', { items });
+    const lastNamed = [...items].reverse().find(i => i.pocketName);
+    await remember(from, ids, lastNamed?.pocketName);
+
+    const touched = [...new Set(items.flatMap(i => i.type === 'transfer' ? [i.fromName, i.toName] : [i.pocketName]))];
+    const onePocket = touched.length === 1 ? touched[0].toUpperCase() : null;
+    let response = onePocket
+      ? pick([`✅ Sip, ${items.length} catatan masuk dari ${onePocket}!`, `✅ Beres! ${items.length} item dicatat dari ${onePocket}.`, `✅ Noted semua, ${items.length} item dari ${onePocket} 👌`]) + '\n\n'
+      : pick([`✅ Beres! Aku catat ${items.length} transaksi:`, `✅ Siap, ${items.length} transaksi udah masuk:`]) + '\n\n';
+    items.forEach(item => {
+      response += describe(item) + (onePocket || item.type === 'transfer' ? '' : ` (${item.pocketName.toUpperCase()})`) + '\n';
+    });
+    const total = items.reduce((sum, i) => sum + (i.type === 'expense' ? i.amount : 0), 0);
+    if (total) response += `\nTotal keluar: *${formatRupiah(total)}*`;
+    for (const name of touched) {
+      const fresh = await getPocketByName(name);
+      if (fresh) response += `\n💳 Sisa ${name.toUpperCase()}: ${formatRupiah(fresh.balance)}`;
+    }
+    response += `\n\nSalah? Balas *undo* ↩️`;
+    await react(sock, session, '✅');
+    await sock.sendMessage(from, { text: response });
   }
-  response += `\n\nSalah? Balas *undo* ↩️`;
 
-  await react(sock, session, '✅');
+  if (!missing.length) return;
+
+  // Expenses whose pocket is unclear: keep them and ask once which pocket paid
+  if (missing.every(t => t.type === 'expense')) {
+    let response = items.length
+      ? `❓ Tinggal ${missing.length === 1 ? 'yang ini' : `${missing.length} ini`}, pocketnya belum jelas:\n\n`
+      : pick(['📝 Oke, aku tangkep ada', '📝 Siap, ada']) + ` ${missing.length} item nih:\n\n`;
+    missing.forEach(t => { response += describe(t) + '\n'; });
+    if (!items.length) response += `\nTotal: *${formatRupiah(missing.reduce((sum, t) => sum + t.amount, 0))}*\n`;
+    pockets = await getAllPockets();
+    response += `\n❓ Bayar pakai pocket apa? Balas nama pocketnya ya (atau *batal*)\n${formatPocketList(pockets)}`;
+    session.step = 'confirm_struk';
+    session.data = { expenses: missing.map(t => ({ name: t.note, amount: t.amount, category: t.category })), pocketId: null };
+    await sock.sendMessage(from, { text: response });
+    await sendPoll(sock, from, 'Pakai pocket apa?', pockets.map(p => p.name));
+    return;
+  }
+
+  let response = `❓ ${items.length ? 'Yang ini belum aku catat' : 'Belum aku catat'}, pocketnya belum jelas atau belum ada:\n\n`;
+  missing.forEach(t => { response += describe(t) + (t.pocket ? ` (${t.pocket})` : '') + '\n'; });
+  response += `\nKirim ulang dengan pocketnya ya, misal: *parkir 5rb cash*\n\n${formatPocketList(pockets)}`;
   await sock.sendMessage(from, { text: response });
 };
 
@@ -1611,5 +1631,9 @@ setInterval(async () => {
   if (sentToday.size > 50) sentToday.clear();
 }, 60 * 1000);
 
-console.log('\n⏳ Menunggu QR Code...');
-await startBot();
+// Tests import this file with BOT_NO_START=1 to drive handleIncomingMessage without WhatsApp
+if (!process.env.BOT_NO_START) {
+  console.log('\n⏳ Menunggu QR Code...');
+  await startBot();
+}
+export { handleIncomingMessage };

@@ -66,6 +66,7 @@ Aturan:
 - Pesan bisa berupa cerita panjang tentang harinya. Ambil SEMUA transaksi yang benar-benar terjadi (uang keluar, uang masuk, pindah saldo), abaikan bagian cerita lain, rencana, harga yang cuma disebut, atau uang milik orang lain.
 - Satu action per item. amount angka rupiah bulat tanpa titik.
 - item cukup nama barangnya (buang "aku habis", "lalu", "tadi").
+- Setiap transaksi bisa pakai pocket berbeda. Tentukan pocket per item dari konteks ceritanya: "sisanya pakai cash" / "yang lain dari cash" berarti item yang belum punya pocket pakai cash; "dari gopay" setelah sebuah item berlaku untuk item itu.
 - Jika pocket disebut sekali untuk semua ("semua dari uangmakan"), isi pocket itu di setiap item.
 - Nama pocket persis seperti di daftar; perbaiki salah ketik/huruf besar. Jika pocket yang disebut jelas tidak ada di daftar, tulis apa adanya. Jika tidak disebut, isi "".
 - "reply": hanya diisi jika actions kosong: balasan singkat, santai, ramah (pakai "aku"/"kamu") untuk obrolan biasa, atau pertanyaan balik singkat jika maksudnya kurang jelas (mis. nominalnya belum ada). Selain itu "".
