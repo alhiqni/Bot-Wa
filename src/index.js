@@ -38,9 +38,20 @@ import {
   deleteBudget,
   getBudgets,
   getExpenseByCategory,
-  touchChat,
-  findChatsByName,
-  getChats
+  asUser,
+  currentUserId,
+  userCode,
+  getUserByJid,
+  getUserById,
+  getActiveUsers,
+  getAdmins,
+  createUser,
+  touchUser,
+  setUserName,
+  setUserStatus,
+  linkOwner,
+  findUsers,
+  getUsers
 } from './database.js';
 import { parseMessage, parseCommand, parseAmount, detectCategory, matchPocket, parseRename } from './parser.js';
 import { extractTextFromImage, parseStrukText, parseIndonesianStruk } from './ocr.js';
@@ -989,6 +1000,14 @@ const handleIncomingMessage = async (sock, msg, body) => {
     return;
   }
 
+  // Admin: "daftar user", "setujui U002", "blokir U002", "buka blokir U002"
+  const me = await getUserById(currentUserId());
+  if (me?.role === 'admin') {
+    if (/^(daftar|list) (user|akun|nomor)$/.test(text)) return sendUserList(sock, from);
+    const adminCmd = text.match(/^(setujui|blokir|buka blokir)\s+(.+)$/);
+    if (adminCmd) return handleAdminAction(sock, from, adminCmd[1], adminCmd[2]);
+  }
+
   // Handle struk confirmation flow
   if (session.step === 'confirm_struk') {
     await handleStrukConfirmation(sock, from, userId, body, session);
@@ -1022,8 +1041,8 @@ const handleIncomingMessage = async (sock, msg, body) => {
   // Short exact commands ("undo", "saldo gopay", "rekap nov") skip Gemini; a longer message that only
   // happens to start with one ("Hari ini rame banget...") is a story and goes to Gemini below
   // "kirim rekap mingguan ke DAKA" / "... ke 0812xxxx": one report to another chat
-  const sendTo = body.trim().match(/^kirim(?:kan)?\s+(?:rekap|laporan)(?:\s+(?:mingguan|minggu ini|seminggu|7 hari))?\s+ke\s+(.+)$/i);
-  if (sendTo) return sendWeeklyReportTo(sock, from, sendTo[1].trim(), session);
+  const sendTo = body.trim().match(/^kirim(?:kan)?\s+(?:rekap|laporan)(ku)?(?:\s+(?:mingguan|minggu ini|seminggu|7 hari))?\s+ke\s+(.+)$/i);
+  if (sendTo) return sendWeeklyReportTo(sock, from, sendTo[2].trim(), Boolean(sendTo[1]), session);
 
   const rename = parseRename(body);
   const command = rename ? { command: 'rename_pocket', ...rename }
@@ -1471,7 +1490,14 @@ async function startBot(retryCount = 0) {
 
 let currentSock = null;
 
-// Typing indicator, first-time welcome, status page counters and one shared error reply
+const textOf = (msg) => (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim();
+// Phone number when WhatsApp gives one (chats may only have a private @lid id)
+const phoneOf = (msg) => {
+  const pn = [msg.key.remoteJidAlt, msg.key.remoteJid].find(j => j?.endsWith('@s.whatsapp.net'));
+  return pn ? pn.split('@')[0].split(':')[0] : null;
+};
+
+// Typing indicator, account check, status page counters and one shared error reply
 const safeHandle = async (sock, msg, work) => {
   const jid = msg.key.remoteJid;
   if (!isPrivateChat(jid)) return;
@@ -1479,12 +1505,19 @@ const safeHandle = async (sock, msg, work) => {
     // Read it first (blue ticks), then a short "reading" pause; typing is shown by sendMessage itself
     await sock.readMessages([msg.key]).catch(() => {});
     await sleep(rand(800, 2500));
-    const known = (await getChats()).includes(jid);
-    await touchChat(jid, msg.pushName);
-    if (!known) {
-      await sock.sendMessage(jid, { text: `Halo! 👋 Aku bot pencatat keuangan.\nCukup chat kayak ngobrol, misal *makan siang 25rb cash*, nanti aku catat.\nKetik *help* buat lihat semua fitur.` });
+    // Every number has its own account; new ones give a nickname and wait for the admin
+    const phone = phoneOf(msg);
+    let user = await getUserByJid(jid);
+    if (!user) {
+      user = await createUser(jid, msg.pushName, phone);
+      await sock.sendMessage(jid, { text: `Halo! 👋 Aku bot pencatat keuangan.\nBiar aku kenal, kamu mau dipanggil siapa?` });
+      console.log(`🆕 Nomor baru chat: ${userCode(user)} ${msg.pushName || ''}`);
+    } else {
+      await touchUser(user.id, msg.pushName, phone);
+      if (user.status === 'pending') await handlePendingUser(sock, user, textOf(msg));
+      else if (user.status === 'active') await asUser(user.id, work);
+      // blocked: no reply at all
     }
-    await work();
     status.lastMessageAt = new Date().toISOString();
     status.messagesHandled++;
   } catch (error) {
@@ -1615,37 +1648,130 @@ const weeklyReport = async (today = dayjs(), { rolling = false } = {}) => {
   return text;
 };
 
-// Find the chat for a name the bot has seen, or a phone number, then send it one weekly report
-const sendWeeklyReportTo = async (sock, from, target, session) => {
+// "kirim rekapku ke X": my own 7-day report goes to X (a user of the bot, or any WhatsApp number).
+// "kirim rekap ke X": X's own report goes to X; only the admin may do that.
+const sendWeeklyReportTo = async (sock, from, target, mine, session) => {
+  const me = await getUserById(currentUserId());
+  if (!mine && me.role !== 'admin') {
+    await sock.sendMessage(from, { text: `🙏 Kamu cuma bisa kirim rekapmu sendiri. Coba: *kirim rekapku ke ${target}*` });
+    return;
+  }
+
+  let user = null; // the bot user the target is, if any
   let jid = null;
   const digits = target.replace(/[^\d]/g, '');
   if (digits.length >= 9 && /^[\d\s+\-()]+$/.test(target)) {
     const phone = digits.replace(/^0/, '62');
-    const [found] = await sock.onWhatsApp(phone).catch(() => []);
-    if (!found?.exists) {
-      await sock.sendMessage(from, { text: `❓ Nomor ${target} nggak ketemu di WhatsApp. Cek lagi nomornya ya.` });
+    user = (await getUsers()).find(u => u.phone === phone) || null;
+    if (user) jid = user.jid;
+    else if (mine) {
+      const [found] = await sock.onWhatsApp(phone).catch(() => []);
+      jid = found?.exists ? found.jid : null;
+    }
+    if (!jid) {
+      await sock.sendMessage(from, { text: mine ? `❓ Nomor ${target} nggak ketemu di WhatsApp. Cek lagi nomornya ya.` : `❓ Nomor ${target} belum terdaftar di bot.` });
       return;
     }
-    jid = found.jid;
   } else {
-    const chats = await findChatsByName(target);
-    if (chats.length !== 1) {
+    const found = (await findUsers(target)).filter(u => u.jid);
+    if (found.length !== 1) {
       await sock.sendMessage(from, {
-        text: chats.length
-          ? `❓ Ada ${chats.length} chat bernama ${target}. Kirim pakai nomornya aja ya, misal: *kirim rekap mingguan ke 08123456789*`
-          : `❓ Aku belum kenal ${target}. Kirim pakai nomornya ya, misal: *kirim rekap mingguan ke 08123456789*`
+        text: found.length
+          ? `❓ Ada ${found.length} akun bernama ${target}. Pakai kodenya ya (ketik *daftar user*), atau nomornya.`
+          : `❓ Aku belum kenal ${target}. Pakai nomornya ya, misal: *kirim rekapku ke 08123456789*`
       });
       return;
     }
-    jid = chats[0].jid;
+    user = found[0];
+    jid = user.jid;
   }
-  if (jid === from) {
-    await sock.sendMessage(from, { text: await weeklyReport(dayjs(), { rolling: true }) });
+
+  if (!mine && user?.status !== 'active') {
+    await sock.sendMessage(from, { text: `❓ ${target} belum punya akun aktif, jadi belum ada rekapnya.` });
     return;
   }
-  await sock.sendMessage(jid, { text: await weeklyReport(dayjs(), { rolling: true }) });
+  const owner = mine ? me : user;
+  const report = await asUser(owner.id, () => weeklyReport(dayjs(), { rolling: true }));
+  const text = mine && jid !== from ? `📊 Rekap dari *${me.name || me.wa_name || userCode(me)}*\n\n${report}` : report;
+  await sock.sendMessage(jid, { text });
+  if (jid === from) return;
   await react(sock, session, '📤');
-  await sock.sendMessage(from, { text: `📤 Sip, rekap 7 hari terakhir udah aku kirim ke ${target}.` });
+  await sock.sendMessage(from, { text: `📤 Sip, rekap 7 hari terakhir ${mine ? 'kamu' : `milik ${user.name || target}`} udah aku kirim ke ${user?.name || target}.` });
+};
+
+// ==================== ACCOUNTS ====================
+
+const displayName = (u) => u.name || u.wa_name || userCode(u);
+const describeUser = (u) => `${userCode(u)} *${displayName(u)}*${u.wa_name && u.wa_name !== u.name ? ` (${u.wa_name})` : ''}${u.phone ? ` +${u.phone}` : ''}`;
+
+const sendUserList = async (sock, from) => {
+  const users = await getUsers();
+  const label = { pending: '⏳ Menunggu', active: '✅ Aktif', blocked: '⛔ Diblokir' };
+  let text = '👥 *Akun bot*\n\n';
+  for (const u of users) text += `${label[u.status] || u.status} · ${describeUser(u)}${u.role === 'admin' ? ' 👑' : ''}\n`;
+  text += '\nBalas *setujui U002*, *blokir U002*, atau *buka blokir U002*.';
+  await sock.sendMessage(from, { text });
+};
+
+// Approve / block / unblock, from WhatsApp ("setujui U002") or from the status page
+const changeUserStatus = async (sock, user, action) => {
+  if (!user || user.role === 'admin') return null;
+  const status = action === 'blokir' ? 'blocked' : 'active';
+  await setUserStatus(user.id, status);
+  if (action === 'setujui' && user.jid && sock) {
+    await sock.sendMessage(user.jid, {
+      text: `🎉 Akunmu udah disetujui, ${displayName(user)}! Sekarang kamu bisa mulai nyatat.\n\nCoba: *setup pocket cash 100rb*, lalu *makan siang 25rb cash*.\nKetik *help* buat lihat semua fitur.`
+    });
+  }
+  return getUserById(user.id);
+};
+
+const handleAdminAction = async (sock, from, action, target) => {
+  const found = await findUsers(target);
+  if (found.length !== 1) {
+    await sock.sendMessage(from, { text: found.length ? `❓ Ada ${found.length} akun bernama ${target}, pakai kodenya ya (ketik *daftar user*).` : `❓ Akun ${target} nggak ketemu. Ketik *daftar user* buat lihat kodenya.` });
+    return;
+  }
+  const user = await changeUserStatus(sock, found[0], action);
+  await sock.sendMessage(from, {
+    text: user
+      ? `${action === 'blokir' ? '⛔' : '✅'} ${describeUser(user)} sekarang ${action === 'blokir' ? 'diblokir' : 'aktif'}.`
+      : '🙏 Akun admin nggak bisa diubah dari sini.'
+  });
+};
+
+// Status page buttons land here
+status.onUserAction = async (id, action) => {
+  const user = await getUserById(id);
+  if (!user) return { error: 'Akun tidak ditemukan' };
+  if (action === 'owner') {
+    const owner = await linkOwner(id);
+    if (owner?.jid && currentSock) {
+      await currentSock.sendMessage(owner.jid, { text: `👑 Nomor ini sekarang terhubung ke akun pemilik (${userCode(owner)}). Semua catatan lamamu ada di sini. Ketik *saldo* buat cek.` });
+    }
+    return { ok: Boolean(owner) };
+  }
+  const map = { approve: 'setujui', block: 'blokir', unblock: 'buka blokir' };
+  if (!map[action]) return { error: 'Aksi tidak dikenal' };
+  return { ok: Boolean(await changeUserStatus(currentSock, user, map[action])) };
+};
+
+// A number that is not active yet: ask for a nickname once, then tell the admins
+const handlePendingUser = async (sock, user, text) => {
+  if (user.name) return; // already asked; waiting for the admin, stay quiet
+  const name = text.replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim();
+  if (!name || name.length > 30 || name.split(' ').length > 4) {
+    await sock.sendMessage(user.jid, { text: '🙂 Tulis nama panggilanmu aja ya (maksimal 4 kata), misal *Daka*.' });
+    return;
+  }
+  await setUserName(user.id, name);
+  await sock.sendMessage(user.jid, { text: `Salam kenal, *${name}*! 🙌 Akunmu (${userCode(user)}) lagi nunggu persetujuan pemilik bot. Nanti aku kabarin ya.` });
+  for (const admin of await getAdmins()) {
+    await sock.sendMessage(admin.jid, {
+      text: `🆕 ${describeUser({ ...user, name })} mau pakai bot.\nBalas *setujui ${userCode(user)}* atau *blokir ${userCode(user)}*, atau buka halaman status bot.`
+    });
+  }
+  console.log(`🆕 Akun baru menunggu persetujuan: ${userCode(user)} ${name}`);
 };
 
 const sentToday = new Set();
@@ -1656,11 +1782,11 @@ const runOnce = async (key, job) => {
   try { await job(); } catch (error) { console.error('Pengingat gagal:', error.message); }
 };
 
-// Scheduled messages: start at a random minute, then one chat at a time with a pause between chats
-const broadcast = async (text) => {
-  for (const jid of await getChats()) {
-    if (!isPrivateChat(jid)) continue;
-    await currentSock.sendMessage(jid, { text });
+// Scheduled messages: one active user at a time, each with their own data, with a pause between chats
+const forEachUser = async (job) => {
+  for (const user of await getActiveUsers()) {
+    if (!isPrivateChat(user.jid)) continue;
+    try { await asUser(user.id, () => job(user)); } catch (error) { console.error(`Pesan terjadwal gagal (${userCode(user)}):`, error.message); }
     await sleep(rand(5000, 15000));
   }
 };
@@ -1672,26 +1798,22 @@ setInterval(async () => {
   const hm = now.format('HH:mm'), day = now.format('YYYY-MM-DD');
 
   if (hm === (process.env.REMINDER_TIME || '21:00')) {
-    await runOnce(`daily-${day}`, async () => {
+    await runOnce(`daily-${day}`, () => forEachUser(async (user) => {
       const today = await getTodaySummary();
-      await broadcast(today.expenseCount === 0
+      await currentSock.sendMessage(user.jid, { text: today.expenseCount === 0
         ? pick(['🌙 Hari ini belum ada catatan pengeluaran. Ada jajan atau bayar sesuatu? Ketik aja, misal *makan 25rb*.', '🌙 Psst, hari ini belum nyatat apa-apa nih. Ada yang kelewat?'])
-        : `🌙 Rekap hari ini: keluar *${formatRupiah(today.totalExpense)}* dari ${today.expenseCount} transaksi. Ketik *hari* untuk detailnya.`);
-    });
+        : `🌙 Rekap hari ini: keluar *${formatRupiah(today.totalExpense)}* dari ${today.expenseCount} transaksi. Ketik *hari* untuk detailnya.` });
+    }));
   }
   if (hm === '08:00' && now.day() === 1) {
-    await runOnce(`weekly-${day}`, async () => broadcast(await weeklyReport(now)));
+    await runOnce(`weekly-${day}`, () => forEachUser(async (user) => currentSock.sendMessage(user.jid, { text: await weeklyReport(now) })));
   }
   if (hm === '08:00' && now.date() === 1) {
-    await runOnce(`monthly-${day}`, async () => {
+    await runOnce(`monthly-${day}`, () => forEachUser(async (user) => {
       const last = now.subtract(1, 'month');
-      for (const jid of await getChats()) {
-        if (!isPrivateChat(jid)) continue;
-        await currentSock.sendMessage(jid, { text: '🗓 Bulan baru! Ini rekap bulan lalu:' });
-        await handleCommand(currentSock, jid, { command: 'rekap', args: `${last.month() + 1} ${last.year()}` }, getSession(jid));
-        await sleep(rand(5000, 15000));
-      }
-    });
+      await currentSock.sendMessage(user.jid, { text: '🗓 Bulan baru! Ini rekap bulan lalu:' });
+      await handleCommand(currentSock, user.jid, { command: 'rekap', args: `${last.month() + 1} ${last.year()}` }, getSession(user.jid));
+    }));
   }
   if (sentToday.size > 50) sentToday.clear();
 }, 60 * 1000);
@@ -1701,4 +1823,4 @@ if (!process.env.BOT_NO_START) {
   console.log('\n⏳ Menunggu QR Code...');
   await startBot();
 }
-export { handleIncomingMessage };
+export { handleIncomingMessage, safeHandle };

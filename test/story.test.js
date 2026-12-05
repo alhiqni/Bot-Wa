@@ -28,12 +28,17 @@ globalThis.fetch = async () => geminiDown
 
 const db = await import('../src/database.js');
 const { handleIncomingMessage } = await import('../src/index.js');
-for (const [name, balance] of [['uangmakan', 500000], ['bri', 1000000], ['gopay', 50000], ['cash', 100000]]) await db.createPocket(name, balance);
+// Fresh database: the first number linked from the status page becomes the admin
+const owner = await db.linkOwner((await db.createUser('1@s.whatsapp.net', 'Alana', '6281111')).id);
+await db.asUser(owner.id, async () => {
+  for (const [name, balance] of [['uangmakan', 500000], ['bri', 1000000], ['gopay', 50000], ['cash', 100000]]) await db.createPocket(name, balance);
+});
 
 const replies = [];
 const sock = { sendMessage: async (jid, c) => { if (c.text) replies.push(c.text); return { key: { id: String(Math.random()) }, message: {} }; } };
-const say = (text) => handleIncomingMessage(sock, { key: { remoteJid: '1@s.whatsapp.net', id: 'm' } }, text);
-const balances = async () => Object.fromEntries((await db.getAllPockets()).map(p => [p.name, p.balance]));
+const say = (text) => db.asUser(owner.id, () => handleIncomingMessage(sock, { key: { remoteJid: '1@s.whatsapp.net', id: 'm' } }, text));
+const balances = () => db.asUser(owner.id, async () => Object.fromEntries((await db.getAllPockets()).map(p => [p.name, p.balance])));
+const pocket = (name) => db.asUser(owner.id, () => db.getPocketByName(name));
 
 let failed = 0;
 const check = (name, ok) => { console.log(`${ok ? '✅' : '❌'} ${name}`); if (!ok) failed++; };
@@ -58,25 +63,27 @@ check('Gemini limit: regex cadangan tetap mencatat', (await balances()).cash ===
 replies.length = 0;
 await say('setup pocket dana senang senang 300rb');
 await say('ya');
-check('buat pocket beberapa kata', (await db.getPocketByName('dana senang senang'))?.balance === 300000);
+check('buat pocket beberapa kata', (await pocket('dana senang senang'))?.balance === 300000);
 await say('nonton 50rb dari danasenang senang');
-check('pakai pocket beberapa kata, spasi beda', (await db.getPocketByName('dana senang senang'))?.balance === 250000);
+check('pakai pocket beberapa kata, spasi beda', (await pocket('dana senang senang'))?.balance === 250000);
 await say('ganti nama pocket uangmakan jadi uang makan harian');
-check('ganti nama pocket', (await db.getPocketByName('uang makan harian'))?.balance === 490000 && !(await db.getPocketByName('uangmakan')));
+check('ganti nama pocket', (await pocket('uang makan harian'))?.balance === 490000 && !(await pocket('uangmakan')));
 await say('bakso 15k dari uang makan harian');
-check('pakai pocket yang baru diganti nama', (await db.getPocketByName('uangmakanharian'))?.balance === 475000);
+check('pakai pocket yang baru diganti nama', (await pocket('uangmakanharian'))?.balance === 475000);
 
 // "kirim rekap mingguan ke <nama/nomor>": exactly one report to that chat, confirmation to the sender
 const sent = [];
 sock.onWhatsApp = async (phone) => [{ exists: true, jid: `${phone}@s.whatsapp.net` }];
 const realSend = sock.sendMessage;
 sock.sendMessage = async (jid, c) => { sent.push([jid, c.text || '']); return realSend(jid, c); };
-await db.touchChat('999@lid', 'DAKA');
+const daka = await db.createUser('999@lid', 'DAKA');
+await db.setUserName(daka.id, 'Daka');
+await db.setUserStatus(daka.id, 'active');
 await say('kirim rekap mingguan ke daka');
 check('rekap ke nama: 1 pesan ke DAKA, berisi laporan', sent.filter(([j]) => j === '999@lid').length === 1 && /Laporan 7 hari terakhir/.test(sent.find(([j]) => j === '999@lid')[1]));
-check('rekap ke nama: pengirim dapat konfirmasi', sent.some(([j, t]) => j === '1@s.whatsapp.net' && /udah aku kirim ke daka/.test(t)));
+check('rekap ke nama: pengirim dapat konfirmasi', sent.some(([j, t]) => j === '1@s.whatsapp.net' && /udah aku kirim ke daka/i.test(t)));
 sent.length = 0;
-await say('kirim rekap mingguan ke 0812-3456-789');
+await say('kirim rekapku ke 0812-3456-789');
 check('rekap ke nomor: 0812 jadi 62812', sent.filter(([j]) => j === '628123456789@s.whatsapp.net').length === 1);
 sent.length = 0;
 await say('kirim rekap mingguan ke budi');

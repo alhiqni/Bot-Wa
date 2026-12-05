@@ -1,5 +1,6 @@
 // Tiny status page at http://localhost:3000 so you can see at a glance that the bot is alive.
 import http from 'http';
+import { getUsers, getUserStats, ownerNeedsLink, userCode } from './database.js';
 
 export const status = {
   state: 'starting',        // starting | qr | connecting | online | offline | logged_out
@@ -9,7 +10,8 @@ export const status = {
   lastMessageAt: null,
   messagesHandled: 0,
   gemini: false,
-  logs: []
+  logs: [],
+  onUserAction: null // set by index.js: (userId, 'approve'|'block'|'unblock'|'owner') => { ok } | { error }
 };
 
 // Keep the last 40 console lines for the page
@@ -43,6 +45,12 @@ const page = `<!doctype html>
   pre{background:#020617;border-radius:10px;padding:12px;font-size:12px;max-height:260px;overflow:auto;white-space:pre-wrap}
   button{background:#334155;color:#e2e8f0;border:0;border-radius:8px;padding:10px 14px;cursor:pointer;font-size:14px}
   button:hover{background:#475569}
+  .users{width:100%;border-collapse:collapse;font-size:14px;margin:8px 0 18px}
+  .users td{padding:8px 6px;border-top:1px solid #334155;vertical-align:top}
+  .users .acts{white-space:nowrap;text-align:right} .users button{padding:6px 10px;font-size:13px;margin-left:4px}
+  .ok{background:#166534}.ok:hover{background:#15803d}.bad{background:#7f1d1d}.bad:hover{background:#991b1b}.gold{background:#854d0e}.gold:hover{background:#a16207}
+  .tag{font-size:12px;padding:2px 8px;border-radius:99px;background:#334155} .tag.pending{background:#854d0e}.tag.active{background:#166534}.tag.blocked{background:#7f1d1d}
+  .note{background:#422006;border-radius:10px;padding:10px 12px;font-size:14px;margin:8px 0}
 </style></head><body><div class="card">
 <h1>💰 Bot Keuangan WA</h1><div class="muted">Halaman ini memperbarui diri setiap 3 detik.</div>
 <div id="state" class="state starting"><span class="dot"></span><span id="label">Memulai…</span></div>
@@ -53,13 +61,46 @@ const page = `<!doctype html>
   <div class="box">Pesan diproses<b id="count">0</b></div>
   <div class="box">AI Gemini<b id="gemini">-</b></div>
 </div>
+<h2 style="font-size:17px;margin:20px 0 4px">👥 Nomor yang chat ke bot</h2>
+<div id="ownernote" class="note" style="display:none">Akun pemilik (data lama) belum terhubung ke nomor. Chat ke bot dari nomormu, jawab namanya, lalu klik <b>👑 Ini nomorku</b> di baris nomormu.</div>
+<table class="users"><tbody id="users"><tr><td class="muted">Memuat…</td></tr></tbody></table>
 <details><summary class="muted">Log terakhir</summary><pre id="logs"></pre></details>
-<p><button onclick="if(confirm('Restart bot sekarang?'))fetch('/restart',{method:'POST'})">🔄 Restart bot</button></p>
+<p><button onclick="if(confirm('Restart bot sekarang?'))post('/restart')">🔄 Restart bot</button></p>
 </div>
 <script>
 const labels={starting:'Memulai…',qr:'Perlu scan QR',connecting:'Menghubungkan…',online:'Bot ONLINE',offline:'Terputus, mencoba lagi…',logged_out:'Logout: hapus folder .baileys_auth lalu restart'};
 const fmt=t=>t?new Date(t).toLocaleString('id-ID',{dateStyle:'medium',timeStyle:'short'}):'-';
 let lastQr=null;
+// The custom header makes other websites' requests fail (browsers won't send it cross-site without our permission)
+const post=(url)=>fetch(url,{method:'POST',headers:{'X-Bot-Admin':'1'}});
+const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const statusLabel={pending:'Menunggu',active:'Aktif',blocked:'Diblokir'};
+const askText={owner:'Jadikan nomor ini akun pemilik? Data lama pindah ke nomor ini.',approve:'Setujui akun ini?',block:'Blokir akun ini? Bot tidak akan membalasnya lagi.',unblock:'Buka blokir akun ini?'};
+async function act(id,action){
+  if(!confirm(askText[action]))return;
+  const r=await (await post('/users/'+id+'/'+action)).json().catch(()=>({error:'gagal'}));
+  if(r.error)alert(r.error);
+  loadUsers();
+}
+const btn=(cls,id,action,text)=>'<button class="'+cls+'" onclick="act('+id+',\\''+action+'\\')">'+text+'</button>';
+async function loadUsers(){
+  try{
+    const d=await (await fetch('/users.json')).json();
+    document.getElementById('ownernote').style.display=d.ownerNeedsLink?'block':'none';
+    const rows=d.users.map(u=>{
+      const b=[];
+      if(d.ownerNeedsLink&&u.status==='pending')b.push(btn('gold',u.id,'owner','👑 Ini nomorku'));
+      if(u.role!=='admin'&&u.status==='pending')b.push(btn('ok',u.id,'approve','✅ Setujui'));
+      if(u.role!=='admin'&&u.status==='blocked')b.push(btn('ok',u.id,'unblock','✅ Buka blokir'));
+      if(u.role!=='admin'&&u.status!=='blocked')b.push(btn('bad',u.id,'block','⛔ Blokir'));
+      const where=u.phone?'+'+esc(u.phone):(u.jid?'nomor tersembunyi':'belum terhubung');
+      return '<tr><td><b>'+esc(u.code)+' '+esc(u.label)+'</b>'+(u.role==='admin'?' 👑':'')+'<br><span class="muted">'+esc(u.wa_name||'')+' '+where+'<br>'+u.pockets+' pocket · '+u.transactions+' transaksi · terakhir '+fmt(u.last_seen)+'</span></td>'+
+        '<td><span class="tag '+esc(u.status)+'">'+(statusLabel[u.status]||esc(u.status))+'</span></td><td class="acts">'+b.join('')+'</td></tr>';
+    });
+    document.getElementById('users').innerHTML=rows.join('')||'<tr><td class="muted">Belum ada yang chat.</td></tr>';
+  }catch{}
+}
+loadUsers();setInterval(loadUsers,10000);
 async function tick(){
   try{
     const s=await (await fetch('/status.json')).json();
@@ -81,12 +122,41 @@ async function tick(){
 tick();setInterval(tick,3000);
 </script></body></html>`;
 
+const json = (res, code, data) => {
+  res.writeHead(code, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(data));
+};
+
+// Only this page may press the buttons: it sends X-Bot-Admin, and the request must come from localhost
+const trustedPost = (req) => req.method === 'POST' && req.headers['x-bot-admin'] === '1' &&
+  (!req.headers.origin || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.origin));
+
 export const startStatusServer = (port = Number(process.env.PORT) || 3000) => {
-  http.createServer((req, res) => {
+  http.createServer(async (req, res) => {
+    const userAction = req.url.match(/^\/users\/(\d+)\/(approve|block|unblock|owner)$/);
     if (req.url === '/status.json') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(status));
-    } else if (req.url === '/restart' && req.method === 'POST') {
+      const { onUserAction, ...rest } = status;
+      json(res, 200, rest);
+    } else if (req.url === '/users.json') {
+      try {
+        const stats = Object.fromEntries((await getUserStats()).map(s => [s.id, s]));
+        const users = (await getUsers()).map(u => ({
+          id: u.id, code: userCode(u), label: u.name || u.wa_name || userCode(u), wa_name: u.wa_name, phone: u.phone, jid: Boolean(u.jid),
+          role: u.role, status: u.status, last_seen: u.last_seen, pockets: stats[u.id]?.pockets || 0, transactions: stats[u.id]?.transactions || 0
+        }));
+        json(res, 200, { users, ownerNeedsLink: await ownerNeedsLink() });
+      } catch (error) {
+        json(res, 500, { error: error.message });
+      }
+    } else if (userAction) {
+      if (!trustedPost(req) || !status.onUserAction) return json(res, 403, { error: 'Ditolak' });
+      try {
+        json(res, 200, await status.onUserAction(Number(userAction[1]), userAction[2]));
+      } catch (error) {
+        json(res, 500, { error: error.message });
+      }
+    } else if (req.url === '/restart') {
+      if (!trustedPost(req)) return json(res, 403, { error: 'Ditolak' });
       res.end('ok');
       console.log('🔄 Restart diminta dari halaman status');
       // start-bot.bat / pm2 starts it again
