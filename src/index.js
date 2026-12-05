@@ -3,7 +3,7 @@ import qrcode from 'qrcode-terminal';
 import fs from 'fs';
 import { createHash } from 'crypto';
 import { status, startStatusServer } from './status.js';
-import { geminiEnabled, interpretText, readReceipt, transcribeVoice } from './gemini.js';
+import { geminiEnabled, understandText, readReceipt, transcribeVoice } from './gemini.js';
 
 // Load .env (KEY=value per line) without extra dependencies
 try {
@@ -1008,16 +1008,17 @@ const handleIncomingMessage = async (sock, msg, body) => {
   // Parse message for transaction
   const pockets = await getAllPockets();
   const pocketNames = pockets.map(p => p.name);
-  let parsed = parseMessage(body, pocketNames);
-
-  // Anything the regex didn't fully get (nothing parsed, or a pocket it can't place) goes to Gemini before we ask back
-  if (geminiEnabled() && !(await understood(parsed, pocketNames))) {
-    const aiCommand = await interpretText(body, pocketNames);
-    const aiParsed = aiCommand ? parseMessage(aiCommand, pocketNames) : null;
-    if (aiParsed && (!parsed || await understood(aiParsed, pocketNames))) {
-      console.log(`🤖 Gemini: "${body}" -> "${aiCommand}"`);
-      parsed = aiParsed;
-    }
+  // Gemini reads every free-form message first; the regex parser is the fallback when Gemini is off, errors or hits its limit
+  let parsed = null;
+  const ai = await understandText(body, pocketNames, await getSetting('last_pocket'));
+  if (ai?.actions.length) {
+    console.log(`🤖 Gemini: "${body}" ->`, JSON.stringify(ai.actions));
+    parsed = ai.actions.length === 1 ? ai.actions[0] : ai.actions;
+  } else if (ai?.reply) {
+    await sock.sendMessage(from, { text: ai.reply });
+    return;
+  } else {
+    parsed = parseMessage(body, pocketNames);
   }
 
   if (!parsed) {
@@ -1036,14 +1037,6 @@ const handleIncomingMessage = async (sock, msg, body) => {
   }
 
   await handleParsed(sock, from, parsed, pockets, session);
-};
-
-// True when every transaction in the parse lands in a pocket that exists (directly, shared in the chat, or the last one used)
-const understood = async (parsed, pocketNames) => {
-  if (!parsed) return false;
-  const txs = [parsed].flat().filter(a => a.type === 'expense' || a.type === 'income');
-  const fallback = txs.find(t => t.pocket)?.pocket || await getSetting('last_pocket');
-  return txs.every(t => pocketNames.includes(t.pocket || fallback));
 };
 
 // Handle several parsed actions from one message

@@ -1,3 +1,5 @@
+import { matchPocket } from './parser.js';
+
 // Google Gemini helper (free tier API key from https://aistudio.google.com/apikey).
 // Everything here is optional: without GEMINI_API_KEY the bot runs on its own regex parser.
 
@@ -41,22 +43,56 @@ const ask = async (parts) => {
 
 const media = (buffer, mimeType) => ({ inline_data: { mime_type: mimeType, data: buffer.toString('base64') } });
 
-// Free text the regex parser didn't fully understand -> bot command string (several joined by "; "), or null
-export const interpretText = async (text, pocketNames) => {
-  const out = await ask([{ text: `Kamu penerjemah untuk bot pencatat keuangan WhatsApp.
-${BOT_FORMAT}
-Pocket yang ada: ${pocketNames.join(', ') || '(belum ada)'}.
-Ubah pesan pengguna di bawah menjadi perintah bot, SATU perintah per transaksi (pesan bisa berisi banyak item, per baris atau dipisah koma).
-Catatan cukup nama barangnya saja (buang kata seperti "aku habis", "lalu", "tadi").
-Jika pocket disebut sekali untuk semua item ("semua dari uangmakan"), tulis "dari <pocket>" di setiap item.
-Pakai nama pocket persis seperti di daftar di atas; perbaiki salah ketik dan beda huruf besar/kecil. Kalau pocket yang disebut jelas tidak ada di daftar, tulis apa adanya.
-Jika pesan bukan soal uang/keuangan, kembalikan daftar kosong.
-Balas JSON: {"commands": ["...", "..."]}
+const CATEGORIES = ['makanan', 'transport', 'belanja', 'tagihan', 'kesehatan', 'hiburan', 'pendidikan', 'lain'];
+const SOURCES = ['gaji', 'bonus', 'jualan', 'hadiah', 'investasi', 'pengembalian', 'lain'];
+const COMMANDS = ['cek_saldo', 'rekap', 'today', 'undo', 'help', 'budget'];
+
+// Any chat message -> { actions, reply } where actions use the parser's shapes, or null if Gemini is off/failed.
+// Gemini only reads; the bot validates every field here before anything touches the database.
+export const understandText = async (text, pocketNames, lastPocket) => {
+  const out = await ask([{ text: `Kamu otak dari bot pencatat keuangan pribadi di WhatsApp. Pengguna menulis bebas dalam bahasa Indonesia santai, boleh typo, singkatan (10k, 10rb, goceng, ceban, 1,5jt), banyak item per baris atau dipisah koma.
+Pocket (dompet/rekening) yang ada: ${pocketNames.join(', ') || '(belum ada)'}.${lastPocket ? ` Pocket terakhir dipakai: ${lastPocket}.` : ''}
+Kategori pengeluaran: ${CATEGORIES.join(', ')}. Sumber pemasukan: ${SOURCES.join(', ')}.
+
+Ubah pesan jadi JSON:
+{"actions": [ ... ], "reply": "..."}
+Jenis action:
+- {"type":"expense","item":"batagor","amount":10000,"category":"makanan","pocket":"uangmakan"}
+- {"type":"income","item":"gaji desember","amount":5000000,"source":"gaji","pocket":"bri"}
+- {"type":"transfer","from":"bri","to":"gopay","amount":100000}
+- {"type":"command","command":"cek_saldo|rekap|today|undo|help|budget","args":"","pocket":""}
+  (cek_saldo = tanya saldo, pocket diisi kalau tanya satu pocket; rekap = laporan bulanan, args mis. "nov 2026"; today = pengeluaran hari ini; undo = batalkan catatan terakhir; budget = lihat/atur anggaran, args mis. "makanan 1jt")
+Aturan:
+- Satu action per item. amount angka rupiah bulat tanpa titik.
+- item cukup nama barangnya (buang "aku habis", "lalu", "tadi").
+- Jika pocket disebut sekali untuk semua ("semua dari uangmakan"), isi pocket itu di setiap item.
+- Nama pocket persis seperti di daftar; perbaiki salah ketik/huruf besar. Jika pocket yang disebut jelas tidak ada di daftar, tulis apa adanya. Jika tidak disebut, isi "".
+- "reply": hanya diisi jika actions kosong: balasan singkat, santai, ramah (pakai "aku"/"kamu") untuk obrolan biasa, atau pertanyaan balik singkat jika maksudnya kurang jelas (mis. nominalnya belum ada). Selain itu "".
 
 Pesan: ${text}` }]);
-  const commands = (Array.isArray(out?.commands) ? out.commands : [out?.command])
-    .map(c => String(c || '').trim()).filter(Boolean);
-  return commands.length ? commands.join('; ') : null;
+  if (!out || !Array.isArray(out.actions)) return null;
+
+  const pocketOf = (name) => {
+    const p = String(name || '').toLowerCase().trim();
+    return p ? matchPocket(p, pocketNames) || p.split(/\s+/)[0] : null;
+  };
+  const money = (n) => Math.round(Number(n));
+  const actions = [];
+  for (const a of out.actions) {
+    const amount = money(a?.amount);
+    if (a?.type === 'expense' && amount > 0) {
+      actions.push({ type: 'expense', note: String(a.item || 'pengeluaran').slice(0, 100), amount,
+        category: CATEGORIES.includes(a.category) ? a.category : 'lain', pocket: pocketOf(a.pocket) });
+    } else if (a?.type === 'income' && amount > 0) {
+      actions.push({ type: 'income', note: String(a.item || 'Pemasukan').slice(0, 100), amount,
+        sumber: SOURCES.includes(a.source) ? a.source : 'lain', pocket: pocketOf(a.pocket) });
+    } else if (a?.type === 'transfer' && amount > 0 && a.from && a.to) {
+      actions.push({ type: 'transfer', fromPocket: pocketOf(a.from), toPocket: pocketOf(a.to), amount, note: `${a.from} ke ${a.to}` });
+    } else if (a?.type === 'command' && COMMANDS.includes(a.command)) {
+      actions.push({ type: 'command', command: a.command, args: String(a.args || '').toLowerCase().trim(), pocket: pocketOf(a.pocket) });
+    }
+  }
+  return { actions, reply: typeof out.reply === 'string' ? out.reply.trim().slice(0, 500) : '' };
 };
 
 // Photo of a receipt -> { store, items: [{ name, amount }], total } or null
