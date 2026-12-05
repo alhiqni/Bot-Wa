@@ -91,9 +91,12 @@ start-bot.bat  Klik dua kali untuk menjalankan
 - **Halaman status bilang "Program bot MATI"**: jendela `start-bot.bat` tertutup. Jalankan lagi.
 - **Rekap tanpa gambar**: grafik dibuat oleh quickchart.io dan butuh internet. Tanpa internet, rekap dikirim sebagai teks.
 - **Poll tidak merespons saat di-tap**: balas dengan mengetik pilihannya. Hasilnya sama.
+- **Bot berhenti dengan kode 403**: nomor sedang dibatasi WhatsApp. Matikan bot sampai pembatasan selesai, jangan dijalankan ulang terus.
 
 ## ⚠️ Catatan
 
 - Bot memakai [Baileys](https://github.com/WhiskeySockets/Baileys), library WhatsApp tidak resmi. Jangan dipakai untuk spam.
+- Pakai **nomor khusus untuk bot**, bukan nomor pribadi. WhatsApp bisa membatasi atau memblokir nomor yang dipakai klien tidak resmi.
+- Supaya tidak terlihat seperti bot, bot ini: membaca pesan dulu, menunggu sebentar, menampilkan "mengetik" lebih lama untuk balasan yang lebih panjang, mengirim satu per satu per chat, tidak membalas grup/status/broadcast/saluran, dan mengirim pengingat terjadwal dengan jeda antar chat. Ini **mengurangi** risiko, tapi tidak bisa menghilangkannya.
 - Semua orang yang chat ke nomor bot melihat data keuangan yang sama dan ikut menerima pengingat. Berikan nomornya hanya ke orang yang dipercaya.
 - Jangan pernah upload folder `.baileys_auth` atau file `.env` ke mana pun.
