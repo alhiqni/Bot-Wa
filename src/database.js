@@ -49,7 +49,7 @@ export const initDb = async () => {
       name TEXT,                       -- nickname the user gave the bot
       wa_name TEXT,                    -- WhatsApp display name
       role TEXT NOT NULL DEFAULT 'member',    -- admin | member
-      status TEXT NOT NULL DEFAULT 'pending', -- pending | active | blocked
+      status TEXT NOT NULL DEFAULT 'pending', -- pending | approved (waiting for the admin's $$$ greeting) | active | blocked
       created_at TEXT NOT NULL,
       last_seen TEXT
     )
@@ -569,7 +569,7 @@ const userIdFromCode = (code) => /^u\d+$/i.test(code.trim()) ? Number(code.trim(
 
 export const getUserByJid = async (jid) => db.get('SELECT * FROM users WHERE jid = ?', jid);
 export const getUserById = async (id) => db.get('SELECT * FROM users WHERE id = ?', id);
-export const getUsers = async () => db.all("SELECT * FROM users ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, id");
+export const getUsers = async () => db.all("SELECT * FROM users ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 WHEN 'active' THEN 2 ELSE 3 END, id");
 export const getActiveUsers = async () => db.all("SELECT * FROM users WHERE status = 'active' AND jid IS NOT NULL ORDER BY id");
 
 // First message from a number: a pending account without a nickname yet

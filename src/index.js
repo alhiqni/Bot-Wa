@@ -1482,9 +1482,14 @@ async function startBot(retryCount = 0) {
 
   // Handle messages
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return; // history sync / old messages: never reply to those
     for (const msg of messages) {
-      if (!msg.message || msg.key.fromMe || !isPrivateChat(msg.key.remoteJid)) continue;
+      // The admin's hand-typed "$$$" greeting from the bot's phone (may arrive as 'append', not 'notify')
+      if (msg.key.fromMe && msg.message && isPrivateChat(msg.key.remoteJid)) {
+        await handleAdminGreeting(sock, msg).catch(error => console.error('Sapaan admin gagal dibaca:', error.message));
+        continue;
+      }
+      if (type !== 'notify') continue; // history sync / old messages: never reply to those
+      if (!msg.message || !isPrivateChat(msg.key.remoteJid)) continue;
 
       // A tap on one of our polls: decrypt the vote and handle it as if the option was typed
       if (msg.message.pollUpdateMessage) {
@@ -1538,42 +1543,66 @@ const phoneOf = async (sock, msg) => {
   return pn ? pn.split('@')[0].split(':')[0] : null;
 };
 
-// Typing indicator, account check, status page counters and one shared error reply
+// Anti-ban verification: a number the bot doesn't serve gets no reply, no typing and no blue ticks.
+// Only "#menyala babiku$" registers it (pending, silent) -> admin approves on localhost (approved, silent)
+// -> admin greets it by hand from the bot's phone with a "$$$..." message (active) -> its next message is its nickname.
+const ACTIVATION_KEYWORD = '#menyala babiku$';
+const isActivation = (text) => text.toLowerCase().replace(/\s+/g, ' ').trim() === ACTIVATION_KEYWORD;
+const ADMIN_GREETING = '$$$';
+
+// The account behind a chat: by chat id, else by phone (seeded numbers / a chat that switched to a hidden @lid id)
+const findChatUser = async (sock, msg) => {
+  const jid = msg.key.remoteJid;
+  const phone = await phoneOf(sock, msg);
+  let user = await getUserByJid(jid);
+  if (!user && phone) {
+    user = (await getUsers()).find(u => u.phone === phone && u.jid !== jid) || null;
+    if (user) user = await setUserJid(user.id, jid);
+  }
+  return { user, phone };
+};
+
+// Account check, then (active users only) read receipt, typing, status page counters and one shared error reply
 const safeHandle = async (sock, msg, work) => {
   const jid = msg.key.remoteJid;
   if (!isPrivateChat(jid)) return;
+  let user = null;
   try {
+    const found = await findChatUser(sock, msg);
+    user = found.user;
+    if (!user) {
+      if (!isActivation(textOf(msg))) return; // ordinary chat from a stranger: the human answers, the bot stays out
+      user = await createUser(jid, msg.pushName, found.phone);
+      console.log(`🔑 Kata kunci aktivasi dari ${userCode(user)} ${msg.pushName || ''} ${found.phone || '(nomor HP tidak kebaca, id ' + jid + ')'}: setujui di halaman status`);
+      return;
+    }
+    await touchUser(user.id, msg.pushName, found.phone);
+    if (user.status !== 'active') return; // pending / approved (waiting for the admin's greeting) / blocked: silent
     // Read it first (blue ticks), then a short "reading" pause; typing is shown by sendMessage itself
     await sock.readMessages([msg.key]).catch(() => {});
     await sleep(rand(800, 2500));
-    // Every number has its own account; new ones give a nickname and wait for the admin
-    const phone = await phoneOf(sock, msg);
-    let user = await getUserByJid(jid);
-    if (!user && phone) {
-      // A number added by phone (seeded / earlier chat id): attach this chat id to it
-      user = (await getUsers()).find(u => u.phone === phone && u.jid !== jid) || null;
-      if (user) user = await setUserJid(user.id, jid);
-    }
-    if (!user) {
-      user = await createUser(jid, msg.pushName, phone);
-      await sock.sendMessage(jid, { text: `Halo! 👋 Aku bot pencatat keuangan.\nBiar aku kenal, kamu mau dipanggil siapa?` });
-      console.log(`🆕 Nomor baru chat: ${userCode(user)} ${msg.pushName || ''} ${phone || '(nomor HP tidak kebaca, id ' + jid + ')'}`);
-    } else {
-      await touchUser(user.id, msg.pushName, phone);
-      if (user.status === 'pending') await handlePendingUser(sock, user, textOf(msg));
-      else if (user.status === 'active') await asUser(user.id, work);
-      // blocked: no reply at all
-    }
+    if (!user.name) await askNickname(sock, user, textOf(msg));
+    else await asUser(user.id, work);
     status.lastMessageAt = new Date().toISOString();
     status.messagesHandled++;
   } catch (error) {
     console.error('❌ Error handling message:', error);
+    if (user?.status !== 'active') return;
     try {
       await sock.sendMessage(jid, { text: '😵 Ups, ada yang error di aku. Coba kirim lagi ya.' });
     } catch (sendErr) {
       console.error('❌ Failed to send error message:', sendErr);
     }
   }
+};
+
+// The admin typed "$$$..." by hand from the bot's own phone to an approved number: that number is now served
+const handleAdminGreeting = async (sock, msg) => {
+  if (!textOf(msg).startsWith(ADMIN_GREETING)) return;
+  const { user } = await findChatUser(sock, msg);
+  if (user?.status !== 'approved') return;
+  await setUserStatus(user.id, 'active');
+  console.log(`👋 Admin sudah menyapa ${userCode(user)} ${displayName(user)}: akun aktif, pesan berikutnya jadi nama panggilannya`);
 };
 
 // Decrypt a vote on one of our polls; returns the chosen option text or null
@@ -1752,23 +1781,20 @@ const describeUser = (u) => `${userCode(u)} *${displayName(u)}*${u.wa_name && u.
 
 const sendUserList = async (sock, from) => {
   const users = await getUsers();
-  const label = { pending: '⏳ Menunggu', active: '✅ Aktif', blocked: '⛔ Diblokir' };
+  const label = { pending: '⏳ Menunggu persetujuan', approved: '👋 Menunggu sapaan $$$', active: '✅ Aktif', blocked: '⛔ Diblokir' };
   let text = '👥 *Akun bot*\n\n';
   for (const u of users) text += `${label[u.status] || u.status} · ${describeUser(u)}${u.role === 'admin' ? ' 👑' : ''}\n`;
   text += '\nBalas *setujui U002*, *blokir U002*, atau *buka blokir U002*.';
   await sock.sendMessage(from, { text });
 };
 
-// Approve / block / unblock, from WhatsApp ("setujui U002") or from the status page
+// Approve / block / unblock, from WhatsApp ("setujui U002") or from the status page.
+// Approving never messages the number: the admin greets it by hand with "$$$..." first (anti-ban).
 const changeUserStatus = async (sock, user, action) => {
   if (!user || user.role === 'admin') return null;
-  const status = action === 'blokir' ? 'blocked' : 'active';
+  const status = action === 'blokir' ? 'blocked' : (action === 'buka blokir' && user.name) ? 'active' : 'approved';
+  if (action === 'setujui' && user.status === 'active') return user;
   await setUserStatus(user.id, status);
-  if (action === 'setujui' && user.jid && sock) {
-    await sock.sendMessage(user.jid, {
-      text: `🎉 Akunmu udah disetujui, ${displayName(user)}! Sekarang kamu bisa mulai nyatat.\n\nCoba: *setup pocket cash 100rb*, lalu *makan siang 25rb cash*.\nKetik *help* buat lihat semua fitur.`
-    });
-  }
   return getUserById(user.id);
 };
 
@@ -1780,9 +1806,10 @@ const handleAdminAction = async (sock, from, action, target) => {
   }
   const user = await changeUserStatus(sock, found[0], action);
   await sock.sendMessage(from, {
-    text: user
-      ? `${action === 'blokir' ? '⛔' : '✅'} ${describeUser(user)} sekarang ${action === 'blokir' ? 'diblokir' : 'aktif'}.`
-      : '🙏 Akun admin nggak bisa diubah dari sini.'
+    text: !user ? '🙏 Akun admin nggak bisa diubah dari sini.'
+      : user.status === 'blocked' ? `⛔ ${describeUser(user)} sekarang diblokir.`
+      : user.status === 'approved' ? `✅ ${describeUser(user)} disetujui. Sekarang sapa dia manual dari HP bot, awali pesannya dengan *$$$*. Setelah itu bot mulai membalas.`
+      : `✅ ${describeUser(user)} sekarang aktif.`
   });
 };
 
@@ -1802,18 +1829,17 @@ status.onUserAction = async (id, action) => {
   return { ok: Boolean(await changeUserStatus(currentSock, user, map[action])) };
 };
 
-// A number that is not active yet: ask for a nickname once, then it waits on the status page
-const handlePendingUser = async (sock, user, text) => {
-  if (user.name) return; // already asked; waiting for the admin, stay quiet
+// First message after the admin's greeting is the nickname
+const askNickname = async (sock, user, text) => {
   const name = text.replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim();
   if (!name || name.length > 30 || name.split(' ').length > 4) {
     await sock.sendMessage(user.jid, { text: '🙂 Tulis nama panggilanmu aja ya (maksimal 4 kata), misal *Daka*.' });
     return;
   }
   await setUserName(user.id, name);
-  await sock.sendMessage(user.jid, { text: `Salam kenal, *${name}*! 🙌 Akunmu (${userCode(user)}) lagi nunggu persetujuan pemilik bot. Nanti aku kabarin ya.` });
-  // The owner approves on the status page (localhost:3000), not in WhatsApp
-  console.log(`🆕 Akun baru menunggu persetujuan di halaman status: ${userCode(user)} ${name}`);
+  await sock.sendMessage(user.jid, {
+    text: `Salam kenal, *${name}*! 🙌 Sekarang kamu bisa mulai nyatat.\n\nCoba: *setup pocket cash 100rb*, lalu *makan siang 25rb cash*.\nKetik *help* buat lihat semua fitur.`
+  });
 };
 
 const sentToday = new Set();
@@ -1903,4 +1929,4 @@ if (!process.env.BOT_NO_START) {
   console.log('\n⏳ Menunggu QR Code...');
   await startBot();
 }
-export { handleIncomingMessage, safeHandle, sendTestRecaps };
+export { handleIncomingMessage, safeHandle, sendTestRecaps, handleAdminGreeting };

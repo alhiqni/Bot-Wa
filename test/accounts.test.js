@@ -44,6 +44,9 @@ const sock = {
 const ALANA = '111@lid', DAKA = '222@lid', ASING = '333@lid';
 const say = (jid, text, pushName) => safeHandle(sock, { key: { remoteJid: jid, id: String(Math.random()) }, pushName, message: { conversation: text } },
   () => handleIncomingMessage(sock, { key: { remoteJid: jid, id: 'm' } }, text));
+// The admin typing from the bot's own phone: a fromMe message in that chat, handled by the live listener
+const { handleAdminGreeting } = await import('../src/index.js');
+const greet = (jid, text) => handleAdminGreeting(sock, { key: { remoteJid: jid, fromMe: true, id: String(Math.random()) }, message: { conversation: text } });
 const to = (jid) => sent.filter(([j]) => j === jid).map(([, t]) => t);
 const lastTo = (jid) => to(jid).at(-1) || '';
 
@@ -57,26 +60,36 @@ check('migrasi: backup dibuat', fs.readdirSync(dir).some(f => f.startsWith('expe
 check('migrasi: data lama milik U001 (pemilik, belum terhubung)', (await db.ownerNeedsLink()) && await db.asUser(1, async () => (await db.getPocketByName('uangmakan'))?.balance === 450000));
 check('migrasi: budget & pocket terakhir ikut pindah', await db.asUser(1, async () => (await db.getBudgets()).length === 1 && await db.getSetting('last_pocket') === 'uangmakan'));
 
-// Owner chats, gives a name, then links the number from the status page
+// Strangers get nothing at all: no reply, no blue ticks, no account
+let reads = 0;
+sock.readMessages = async () => { reads++; };
 await say(ALANA, 'halo', 'Alana C');
-check('nomor baru ditanya nama', /dipanggil siapa/.test(lastTo(ALANA)));
-await say(ALANA, 'Alana');
-check('nomor baru menunggu persetujuan', /nunggu persetujuan/.test(lastTo(ALANA)) && (await userOf(ALANA)).status === 'pending');
+check('nomor asing chat biasa: tidak dibalas, tidak dibaca, tidak dicatat', to(ALANA).length === 0 && reads === 0 && !(await userOf(ALANA)));
+await say(ALANA, 'menyala babiku');
+check('kata kunci tanpa simbol: tetap diam', !(await userOf(ALANA)));
+await say(ALANA, '  #MENYALA   Babiku$ ', 'Alana C');
+check('kata kunci #menyala babiku$ (huruf bebas): dicatat menunggu, tetap diam', (await userOf(ALANA))?.status === 'pending' && to(ALANA).length === 0 && reads === 0);
+
+// The owner links the number from the status page
 await status.onUserAction((await userOf(ALANA)).id, 'owner');
 const alana = await userOf(ALANA);
 check('"Ini nomorku": nomor jadi akun pemilik U001 berisi data lama', alana.id === 1 && alana.role === 'admin' && (await pocketsOf(ALANA)).uangmakan === 450000);
 await say(ALANA, 'kopi 10k dari uangmakan');
-check('pemilik bisa nyatat ke pocket lamanya', (await pocketsOf(ALANA)).uangmakan === 440000);
+check('pemilik bisa nyatat ke pocket lamanya', (await pocketsOf(ALANA)).uangmakan === 440000 && reads > 0);
 
-// A second number signs up; the admin is told and approves from WhatsApp
-await say(DAKA, 'halo', 'DAKA');
-await say(DAKA, 'Daka');
-check('nomor baru tidak dikirim ke WA pemilik (cukup di halaman status)', !to(ALANA).some(t => /mau pakai bot/.test(t)) && (await userOf(DAKA)).name === 'Daka');
-const before = to(DAKA).length;
-await say(DAKA, 'saldo');
-check('nomor yang menunggu tidak dibalas', to(DAKA).length === before);
+// A second number: keyword -> approved on WhatsApp by the admin -> silent until the admin's $$$ greeting -> nickname
+await say(DAKA, '#menyala babiku$', 'DAKA');
+check('nomor baru tidak dikirim ke WA pemilik (cukup di halaman status)', !to(ALANA).some(t => /DAKA|menyala/i.test(t)));
 await say(ALANA, `setujui ${db.userCode(await userOf(DAKA))}`);
-check('disetujui: Daka dikabari', /disetujui/.test(lastTo(DAKA)) && (await userOf(DAKA)).status === 'active');
+check('disetujui: admin diingatkan kirim sapaan $$$, Daka belum dikabari', /\$\$\$/.test(lastTo(ALANA)) && to(DAKA).length === 0 && (await userOf(DAKA)).status === 'approved');
+await say(DAKA, 'saldo');
+check('disetujui tapi belum disapa: tetap diam', to(DAKA).length === 0);
+await greet(DAKA, 'halo biasa tanpa simbol');
+check('pesan admin tanpa $$$: belum aktif', (await userOf(DAKA)).status === 'approved');
+await greet(DAKA, '$$$Hiii, selamat bot sudah aktif di kamu yaa! Kenalin dong siapa kamu, biar bot bisa manggil kamu 😊');
+check('sapaan $$$ dari HP bot: akun aktif', (await userOf(DAKA)).status === 'active');
+await say(DAKA, 'Daka');
+check('balasan berikutnya jadi nama panggilan', (await userOf(DAKA)).name === 'Daka' && /Salam kenal, \*Daka\*/.test(lastTo(DAKA)));
 
 // Separate data
 await say(DAKA, 'saldo');
@@ -100,7 +113,7 @@ await say(ALANA, 'kirim rekap mingguan ke Daka');
 check('admin kirim rekap Daka ke Daka: isi data Daka, bukan Alana', to(DAKA).length === 1 && !/kopi|batagor/.test(to(DAKA)[0]));
 sent.length = 0;
 await say(ALANA, 'kirim rekapku ke Daka');
-check('kirim rekapku: data Alana ke Daka', /Rekap dari \*Alana\*/.test(to(DAKA)[0] || ''));
+check('kirim rekapku: data Alana ke Daka', /Rekap dari \*Pemilik\*/.test(to(DAKA)[0] || ''));
 
 // Block
 await say(ALANA, `blokir ${db.userCode(await userOf(DAKA))}`);
@@ -109,11 +122,14 @@ await say(DAKA, 'saldo');
 check('diblokir: tidak dibalas sama sekali', to(DAKA).length === 0);
 
 // A stranger approved from the status page
-await say(ASING, 'p', 'Asing');
-await say(ASING, 'Budi Santoso');
+await say(ASING, '#menyala babiku$', 'Asing');
 await status.onUserAction((await userOf(ASING)).id, 'approve');
-check('setujui dari halaman status', (await userOf(ASING)).status === 'active'); // the WhatsApp notice needs the live connection
+check('setujui dari halaman status: menunggu sapaan, tanpa pesan', (await userOf(ASING)).status === 'approved' && to(ASING).length === 0);
 check('admin tidak bisa diblokir', (await status.onUserAction(1, 'block')).ok === false && (await userOf(ALANA)).status === 'active');
+await say(ALANA, `blokir ${db.userCode(await userOf(ASING))}`);
+await greet(ASING, '$$$halo');
+await say(ASING, '#menyala babiku$');
+check('diblokir: sapaan $$$ & kata kunci tidak mengaktifkan lagi', (await userOf(ASING)).status === 'blocked' && to(ASING).length === 0);
 
 console.log(failed ? `⚠️ ${failed} gagal` : '🎉 Semua lulus');
 process.exit(failed ? 1 : 0);

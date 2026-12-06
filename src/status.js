@@ -49,7 +49,7 @@ const page = `<!doctype html>
   .users td{padding:8px 6px;border-top:1px solid #334155;vertical-align:top}
   .users .acts{white-space:nowrap;text-align:right} .users button{padding:6px 10px;font-size:13px;margin-left:4px}
   .ok{background:#166534}.ok:hover{background:#15803d}.bad{background:#7f1d1d}.bad:hover{background:#991b1b}.gold{background:#854d0e}.gold:hover{background:#a16207}
-  .tag{font-size:12px;padding:2px 8px;border-radius:99px;background:#334155} .tag.pending{background:#854d0e}.tag.active{background:#166534}.tag.blocked{background:#7f1d1d}
+  .tag{font-size:12px;padding:2px 8px;border-radius:99px;background:#334155} .tag.pending{background:#854d0e}.tag.active{background:#166534}.tag.blocked{background:#7f1d1d}.tag.approved{background:#1e40af}
   .note{background:#422006;border-radius:10px;padding:10px 12px;font-size:14px;margin:8px 0}
 </style></head><body><div class="card">
 <h1>💰 Bot Keuangan WA</h1><div class="muted">Halaman ini memperbarui diri setiap 3 detik.</div>
@@ -75,8 +75,8 @@ let lastQr=null;
 // The custom header makes other websites' requests fail (browsers won't send it cross-site without our permission)
 const post=(url)=>fetch(url,{method:'POST',headers:{'X-Bot-Admin':'1'}});
 const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const statusLabel={pending:'Menunggu',active:'Aktif',blocked:'Diblokir'};
-const askText={owner:'Jadikan nomor ini akun pemilik? Data lama pindah ke nomor ini.',approve:'Setujui akun ini?',block:'Blokir akun ini? Bot tidak akan membalasnya lagi.',unblock:'Buka blokir akun ini?'};
+const statusLabel={pending:'Minta akses',approved:'Tunggu sapaan $$$',active:'Aktif',blocked:'Diblokir'};
+const askText={owner:'Jadikan nomor ini akun pemilik? Data lama pindah ke nomor ini.',approve:'Setujui akun ini? Bot belum membalas sampai kamu menyapanya manual dari HP bot dengan pesan berawalan $$$.',block:'Blokir akun ini? Bot tidak akan membalasnya lagi.',unblock:'Buka blokir akun ini?'};
 async function act(id,action){
   if(!confirm(askText[action]))return;
   const r=await (await post('/users/'+id+'/'+action)).json().catch(()=>({error:'gagal'}));
@@ -92,7 +92,7 @@ async function loadUsers(){
     const waiting=d.users.filter(u=>u.status==='pending');
     const pn=document.getElementById('pendingnote');
     pn.style.display=waiting.length?'block':'none';
-    pn.innerHTML='🔔 <b>'+waiting.length+' nomor menunggu persetujuan:</b> '+waiting.map(u=>esc(u.label)).join(', ')+'. Setujui atau blokir di daftar bawah.';
+    pn.innerHTML='🔔 <b>'+waiting.length+' nomor menunggu persetujuan:</b> '+waiting.map(u=>esc(u.label)).join(', ')+'. Mereka sudah kirim kata kunci #menyala babiku$. Setujui atau blokir di daftar bawah.';
     document.title=(waiting.length?'('+waiting.length+') ':'')+'Bot Keuangan WA';
     const rows=d.users.map(u=>{
       const b=[];
@@ -100,11 +100,12 @@ async function loadUsers(){
       if(u.role!=='admin'&&u.status==='pending')b.push(btn('ok',u.id,'approve','✅ Setujui'));
       if(u.role!=='admin'&&u.status==='blocked')b.push(btn('ok',u.id,'unblock','✅ Buka blokir'));
       if(u.role!=='admin'&&u.status!=='blocked')b.push(btn('bad',u.id,'block','⛔ Blokir'));
+      const hint=u.status==='approved'?'<br><span class="muted">Sapa manual dari HP bot: <b>$$$Hiii, selamat bot sudah aktif di kamu yaa! Kenalin dong siapa kamu, biar bot bisa manggil kamu 😊</b></span>':'';
       const where=u.phone?'+'+esc(u.phone):(u.jid?'nomor tersembunyi':'belum terhubung');
-      return '<tr><td><b>'+esc(u.code)+' '+esc(u.label)+'</b>'+(u.role==='admin'?' 👑':'')+'<br><span class="muted">'+esc(u.wa_name||'')+' '+where+'<br>'+u.pockets+' pocket · '+u.transactions+' transaksi · terakhir '+fmt(u.last_seen)+'</span></td>'+
+      return '<tr><td><b>'+esc(u.code)+' '+esc(u.label)+'</b>'+(u.role==='admin'?' 👑':'')+'<br><span class="muted">'+esc(u.wa_name||'')+' '+where+'<br>'+u.pockets+' pocket · '+u.transactions+' transaksi · terakhir '+fmt(u.last_seen)+'</span>'+hint+'</td>'+
         '<td><span class="tag '+esc(u.status)+'">'+(statusLabel[u.status]||esc(u.status))+'</span></td><td class="acts">'+b.join('')+'</td></tr>';
     });
-    document.getElementById('users').innerHTML=rows.join('')||'<tr><td class="muted">Belum ada yang chat.</td></tr>';
+    document.getElementById('users').innerHTML=rows.join('')||'<tr><td class="muted">Belum ada nomor.</td></tr>';
   }catch{}
 }
 loadUsers();setInterval(loadUsers,10000);
