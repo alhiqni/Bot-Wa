@@ -1,5 +1,6 @@
 import dayjs from 'dayjs';
 import { matchPocket } from './parser.js';
+import { messageDay } from './database.js';
 
 // Google Gemini helper (free tier API key from https://aistudio.google.com/apikey).
 // Everything here is optional: without GEMINI_API_KEY the bot runs on its own regex parser.
@@ -63,7 +64,7 @@ export const checkDate = (value, today = dayjs()) => {
 };
 
 export const understandText = async (text, pocketNames, lastPocket) => {
-  const today = dayjs();
+  const today = messageDay(); // the day the message was sent (differs for messages that waited while the bot was off)
   const out = await ask([{ text: `Kamu otak dari bot pencatat keuangan pribadi di WhatsApp. Pengguna menulis bebas dalam bahasa Indonesia santai, boleh typo, singkatan (10k, 10rb, goceng, ceban, 1,5jt), banyak item per baris atau dipisah koma.
 Pocket (dompet/rekening) yang ada: ${pocketNames.join(', ') || '(belum ada)'}.${lastPocket ? ` Pocket terakhir dipakai: ${lastPocket}.` : ''}
 Kategori pengeluaran: ${CATEGORIES.join(', ')}. Sumber pemasukan: ${SOURCES.join(', ')}.

@@ -23,7 +23,9 @@ let db = null;
 // Every query below only sees the data of the user whose message is being handled.
 // asUser(id, fn) sets that user for everything fn awaits; a query outside it throws instead of leaking data.
 const userContext = new AsyncLocalStorage();
-export const asUser = (userId, fn) => userContext.run({ userId }, fn);
+// sentAt (ms): handling a message that arrived while the bot was off, so "today" is the day it was sent
+export const asUser = (userId, fn, sentAt) => userContext.run({ userId, sentAt }, fn);
+export const messageDay = () => dayjs(userContext.getStore()?.sentAt || undefined);
 const uid = () => {
   const id = userContext.getStore()?.userId;
   if (!id) throw new Error('Tidak ada user aktif untuk query ini');
@@ -103,6 +105,7 @@ export const initDb = async () => {
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS budgets (user_id INTEGER NOT NULL, category TEXT NOT NULL, amount REAL NOT NULL, PRIMARY KEY (user_id, category));
     CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS seen_messages (id TEXT PRIMARY KEY, at TEXT NOT NULL);
   `);
   // WhatsApp display name of each chat, so "kirim rekap ke DAKA" can find it (added later: migrate old databases)
   if (!(await db.all('PRAGMA table_info(chats)')).some(c => c.name === 'name')) await db.exec('ALTER TABLE chats ADD COLUMN name TEXT');
@@ -266,7 +269,7 @@ export const deletePocket = async (id) => {
 // Add transaction (generic)
 export const addTransaction = async (data) => {
   // data.date (YYYY-MM-DD) back-dates it: "kemarin makan 20rb"
-  const now = dayjs();
+  const now = messageDay();
   const createdDate = data.date || now.format('YYYY-MM-DD');
   const createdAt = `${createdDate} ${now.format('HH:mm:ss')}`;
 
@@ -631,3 +634,10 @@ export const getUserStats = async () => db.all(`
   SELECT u.id, (SELECT COUNT(*) FROM pockets p WHERE p.user_id = u.id) AS pockets,
     (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id) AS transactions
   FROM users u`);
+
+// True the first time a WhatsApp message id is seen (a message delivered again after a restart is skipped)
+export const firstSeen = async (id) => {
+  if (!id) return true;
+  await db.run("DELETE FROM seen_messages WHERE at < datetime('now', '-14 days')");
+  return (await db.run("INSERT OR IGNORE INTO seen_messages (id, at) VALUES (?, datetime('now'))", id)).changes === 1;
+};

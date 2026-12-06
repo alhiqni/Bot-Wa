@@ -51,7 +51,8 @@ import {
   setUserJid,
   linkOwner,
   findUsers,
-  getUsers
+  getUsers,
+  firstSeen,
 } from './database.js';
 import { parseMessage, parseCommand, parseAmount, detectCategory, matchPocket, parseRename } from './parser.js';
 import { extractTextFromImage, parseStrukText, parseIndonesianStruk } from './ocr.js';
@@ -1488,8 +1489,11 @@ async function startBot(retryCount = 0) {
         await handleAdminGreeting(sock, msg).catch(error => console.error('Sapaan admin gagal dibaca:', error.message));
         continue;
       }
-      if (type !== 'notify') continue; // history sync / old messages: never reply to those
       if (!msg.message || !isPrivateChat(msg.key.remoteJid)) continue;
+      if (!(await firstSeen(msg.key.id))) continue; // delivered again after a restart: already handled
+      // Sent while the bot was off: WhatsApp delivers it on reconnect as 'append'. Recorded quietly, one summary per chat.
+      if (type === 'append') { queueBacklog(sock, msg); continue; }
+      if (type !== 'notify') continue;
 
       // A tap on one of our polls: decrypt the vote and handle it as if the option was typed
       if (msg.message.pollUpdateMessage) {
@@ -1594,6 +1598,87 @@ const safeHandle = async (sock, msg, work) => {
       console.error('❌ Failed to send error message:', sendErr);
     }
   }
+};
+
+// ==================== MESSAGES THAT WAITED WHILE THE BOT WAS OFF ====================
+// Each is handled like a live one (same accounts rules, dated the day it was sent), but the replies are collected
+// instead of sent, and each chat gets one summary a little after its last waiting message.
+const backlog = new Map(); // chat id -> { items: [], timer }
+let backlogChain = Promise.resolve(); // strictly one at a time, in arrival order
+const BACKLOG_QUIET_MS = 20000;
+const queueBacklog = (sock, msg) => {
+  backlogChain = backlogChain.then(() => handleBacklogMessage(sock, msg)).catch(error => console.error('❌ Pesan tertunda gagal:', error));
+  return backlogChain;
+};
+
+const handleBacklogMessage = async (sock, msg) => {
+  const jid = msg.key.remoteJid;
+  const m = msg.message;
+  const text = (textOf(msg) || m.imageMessage?.caption || m.documentMessage?.caption || '').trim();
+  const { user, phone } = await findChatUser(sock, msg);
+  if (!user) {
+    if (!isActivation(text)) return;
+    const created = await createUser(jid, msg.pushName, phone);
+    console.log(`🔑 Kata kunci aktivasi (saat bot off) dari ${userCode(created)} ${msg.pushName || ''}: setujui di halaman status`);
+    return;
+  }
+  await touchUser(user.id, msg.pushName, phone);
+  if (user.status !== 'active') return;
+
+  const sentAt = Number(msg.messageTimestamp) * 1000 || Date.now();
+  const entry = backlog.get(jid) || { items: [] };
+  backlog.set(jid, entry);
+  const item = { sentAt, text, replies: [] };
+  entry.items.push(item);
+  if (m.imageMessage || m.documentMessage || m.audioMessage || !text) {
+    item.replies.push('📎 Foto/voice note belum aku proses. Kirim ulang ya.');
+  } else {
+    // Same handler as live chat, with a socket that collects replies instead of sending them
+    const quiet = {
+      ...sock,
+      readMessages: async () => {},
+      sendPresenceUpdate: async () => {},
+      sendMessage: async (to, content) => {
+        if (content.text || content.caption) item.replies.push(content.text || content.caption);
+        if (content.poll) item.replies.push(`❓ ${content.poll.name}`);
+        return { key: { id: `backlog-${Math.random()}` }, message: {} };
+      }
+    };
+    if (!user.name) await askNickname(quiet, user, text);
+    else await asUser(user.id, () => handleIncomingMessage(quiet, msg, text), sentAt);
+    // A question the user never saw can't be answered by their next waiting message: drop it
+    if (getSession(jid).step !== 'idle') {
+      clearSession(jid);
+      item.unfinished = true;
+    }
+  }
+  clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => sendBacklogSummary(jid).catch(error => console.error('❌ Ringkasan pesan tertunda gagal:', error)), BACKLOG_QUIET_MS);
+};
+
+const backlogSummary = (items) => {
+  let text = `🙏 Maaf, tadi aku lagi off. Ini ${items.length} pesanmu yang baru aku proses:\n\n`;
+  for (const item of items) {
+    const sent = dayjs(item.sentAt);
+    const old = dayjs().diff(sent, 'day') >= 3;
+    text += `🕒 *${dayLabel(sent.format('YYYY-MM-DD'))} ${sent.format('HH:mm')}*${old ? ' ⚠️ sudah lebih dari 3 hari, cek lagi ya' : ''}\n`;
+    if (item.text) text += `💬 _${item.text.replace(/\s+/g, ' ').slice(0, 80)}${item.text.length > 80 ? '…' : ''}_\n`;
+    const reply = item.replies.join('\n').split('\n').filter(l => !/undo/i.test(l)).join('\n').trim();
+    text += `${reply.slice(0, 600)}${reply.length > 600 ? '…' : ''}\n`;
+    if (item.unfinished) text += '⚠️ Yang ini belum tercatat karena aku perlu tanya dulu. Kirim ulang ya, sekalian sebut pocketnya.\n';
+    text += '\n';
+  }
+  return text + 'Ada yang salah? Balas *undo* untuk batalin yang terakhir, atau *koreksi* untuk pilih yang mau diubah.';
+};
+
+const sendBacklogSummary = async (jid) => {
+  const entry = backlog.get(jid);
+  backlog.delete(jid);
+  if (!entry?.items.length) return;
+  await sleep(rand(2000, 15000)); // chats don't all get their summary at the same second
+  await (currentSock || {}).sendMessage?.(jid, { text: backlogSummary(entry.items) });
+  status.lastMessageAt = new Date().toISOString();
+  status.messagesHandled += entry.items.length;
 };
 
 // The admin typed "$$$..." by hand from the bot's own phone to an approved number: that number is now served
@@ -1929,4 +2014,4 @@ if (!process.env.BOT_NO_START) {
   console.log('\n⏳ Menunggu QR Code...');
   await startBot();
 }
-export { handleIncomingMessage, safeHandle, sendTestRecaps, handleAdminGreeting };
+export { handleIncomingMessage, safeHandle, sendTestRecaps, handleAdminGreeting, queueBacklog, backlog, backlogSummary };
