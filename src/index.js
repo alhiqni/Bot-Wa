@@ -110,13 +110,14 @@ Halo! 👋 Aku asisten keuanganmu. Cukup chat seperti ngobrol biasa:
 Angka: 50000 · 50rb · 50k · 1.5jt · 50.000
 `;
 
+// One emoji per category, used everywhere (labels and short lines)
 const categoryLabels = {
   makanan: '🍽 Makanan',
-  transport: '🚌 Transport',
+  transport: '🛵 Transport',
   belanja: '🛍 Belanja',
-  tagihan: '📄 Tagihan',
-  kesehatan: '🏥 Kesehatan',
-  hiburan: '🎮 Hiburan',
+  tagihan: '🧾 Tagihan',
+  kesehatan: '💊 Kesehatan',
+  hiburan: '🎬 Hiburan',
   pendidikan: '📚 Pendidikan',
   lain: '📦 Lainnya'
 };
@@ -631,7 +632,7 @@ const handleCommand = async (sock, from, command, session) => {
     response += `━━━━━━━━━━━━━━━━━━━━━━━\n\n`;
 
     // Pocket balances
-    response += `💰 *SALDO POCKET:*\n`;
+    response += summary.isPast ? `💰 *SALDO AKHIR ${summary.month.toUpperCase()}:*\n` : `💰 *SALDO POCKET:*\n`;
     if (summary.pockets.length > 0) {
       summary.pockets.forEach(p => {
         response += `• ${p.name.toUpperCase()}: ${formatRupiah(p.balance)}\n`;
@@ -710,7 +711,7 @@ const handleCommand = async (sock, from, command, session) => {
       summary.transactions.forEach((t, i) => {
         const icon = t.type === 'expense' ? '💸' : t.type === 'income' ? '💵' : t.type === 'transfer' ? '🔄' : '✏️';
         const amt = t.type === 'expense' ? -Math.abs(t.amount) : t.amount;
-        response += `#${t.id} ${icon} ${t.note} - ${formatRupiah(amt)}`;
+        response += `#${t.id} ${icon} ${t.note}: ${formatRupiah(amt)}`;
         if (t.pocket_name) response += ` (${t.pocket_name.toUpperCase()})`;
         if (t.category) response += ` [${categoryLabels[t.category] || t.category}]`;
         if (t.sumber) response += ` [${sumberLabels[t.sumber] || t.sumber}]`;
@@ -750,11 +751,18 @@ const handleCommand = async (sock, from, command, session) => {
       response += `Saldo: ${formatRupiah(p.balance)}\n\n`;
 
       if (pocketTxs.length > 0) {
-        response += `*Transaksi bulan ini:*\n`;
+        // amounts are signed: money in > 0, money out < 0 (transfers have one row per pocket)
+        const masuk = pocketTxs.filter(t => t.amount > 0).reduce((sum, t) => sum + t.amount, 0);
+        const keluar = pocketTxs.filter(t => t.amount < 0).reduce((sum, t) => sum - t.amount, 0);
+        response += `*Bulan ini (${pocketTxs.length} transaksi):*\n`;
+        response += `⬇️ Masuk: ${formatRupiah(masuk)}\n⬆️ Keluar: ${formatRupiah(keluar)}\n\n`;
+        response += `*${Math.min(10, pocketTxs.length)} terakhir:*\n`;
         pocketTxs.slice(0, 10).forEach(t => {
           const icon = t.type === 'expense' ? '💸' : t.type === 'income' ? '💵' : t.type === 'transfer' ? '🔄' : '✏️';
-          response += `${icon} ${t.note} - ${formatRupiah(t.amount)}\n`;
+          response += `${icon} ${t.note}: ${formatRupiah(t.amount)}\n`;
         });
+      } else {
+        response += 'Belum ada transaksi bulan ini.';
       }
 
       await sock.sendMessage(from, { text: response });
@@ -799,7 +807,7 @@ const handleCommand = async (sock, from, command, session) => {
     transactions.forEach((t, i) => {
       const icon = t.type === 'expense' ? '💸' : t.type === 'income' ? '💵' : t.type === 'transfer' ? '🔄' : '✏️';
       const amt = t.type === 'expense' ? -Math.abs(t.amount) : t.amount;
-      response += `${i+1}. ${icon} ${t.note} - ${formatRupiah(amt)}`;
+      response += `${i+1}. ${icon} ${t.note}: ${formatRupiah(amt)}`;
       if (t.pocket_name) response += ` (${t.pocket_name.toUpperCase()})`;
       if (t.category) response += ` [${categoryLabels[t.category] || t.category}]`;
       if (t.sumber) response += ` [${sumberLabels[t.sumber] || t.sumber}]`;
@@ -1521,8 +1529,12 @@ let currentSock = null;
 
 const textOf = (msg) => (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim();
 // Phone number when WhatsApp gives one (chats may only have a private @lid id)
-const phoneOf = (msg) => {
-  const pn = [msg.key.remoteJidAlt, msg.key.remoteJid].find(j => j?.endsWith('@s.whatsapp.net'));
+// Phone number of the sender. A hidden-id (@lid) chat without remoteJidAlt is looked up in Baileys' own lid->phone table.
+const phoneOf = async (sock, msg) => {
+  let pn = [msg.key.remoteJidAlt, msg.key.remoteJid].find(j => j?.endsWith('@s.whatsapp.net'));
+  if (!pn && msg.key.remoteJid?.endsWith('@lid')) {
+    pn = await sock.signalRepository?.lidMapping?.getPNForLID(msg.key.remoteJid).catch(() => null);
+  }
   return pn ? pn.split('@')[0].split(':')[0] : null;
 };
 
@@ -1535,7 +1547,7 @@ const safeHandle = async (sock, msg, work) => {
     await sock.readMessages([msg.key]).catch(() => {});
     await sleep(rand(800, 2500));
     // Every number has its own account; new ones give a nickname and wait for the admin
-    const phone = phoneOf(msg);
+    const phone = await phoneOf(sock, msg);
     let user = await getUserByJid(jid);
     if (!user && phone) {
       // A number added by phone (seeded / earlier chat id): attach this chat id to it
@@ -1545,7 +1557,7 @@ const safeHandle = async (sock, msg, work) => {
     if (!user) {
       user = await createUser(jid, msg.pushName, phone);
       await sock.sendMessage(jid, { text: `Halo! 👋 Aku bot pencatat keuangan.\nBiar aku kenal, kamu mau dipanggil siapa?` });
-      console.log(`🆕 Nomor baru chat: ${userCode(user)} ${msg.pushName || ''}`);
+      console.log(`🆕 Nomor baru chat: ${userCode(user)} ${msg.pushName || ''} ${phone || '(nomor HP tidak kebaca, id ' + jid + ')'}`);
     } else {
       await touchUser(user.id, msg.pushName, phone);
       if (user.status === 'pending') await handlePendingUser(sock, user, textOf(msg));

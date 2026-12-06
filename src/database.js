@@ -429,8 +429,13 @@ export const getMonthlySummary = async (month = dayjs()) => {
     WHERE user_id = ? AND type = 'adjustment' AND created_date BETWEEN ? AND ?
   `, uid(), monthStart, monthEnd);
 
-  // Pocket balances
-  const pockets = await getAllPockets();
+  // Pocket balances at the end of that month: today's balance minus the (signed) transactions after it
+  const later = await db.all(`
+    SELECT pocket_id, SUM(amount) as total FROM transactions
+    WHERE user_id = ? AND created_date > ? GROUP BY pocket_id
+  `, uid(), monthEnd);
+  const pockets = (await getAllPockets()).map(p => ({ ...p, balance: p.balance - (later.find(l => l.pocket_id === p.id)?.total || 0) }));
+  const isPast = now.endOf('month').isBefore(dayjs(), 'day');
 
   const totalExpense = expenseByCategory.reduce((sum, c) => sum + c.total, 0);
   const totalIncome = incomeBySumber.reduce((sum, s) => sum + s.total, 0);
@@ -446,7 +451,8 @@ export const getMonthlySummary = async (month = dayjs()) => {
     transferCount: transfers[0]?.count || 0,
     transferTotal: totalTransfer,
     adjustmentCount: adjustments[0]?.count || 0,
-    pockets
+    pockets,
+    isPast
   };
 };
 
@@ -609,7 +615,9 @@ export const linkOwner = async (pendingId) => {
   return getUserById(owner.id);
 };
 
-export const ownerNeedsLink = async () => Boolean(await db.get("SELECT id FROM users WHERE role = 'admin' AND jid IS NULL"));
+// True when the owner still has to claim a number: an admin without a number, or no admin at all (fresh database)
+export const ownerNeedsLink = async () => Boolean(await db.get("SELECT id FROM users WHERE role = 'admin' AND jid IS NULL"))
+  || !(await db.get("SELECT id FROM users WHERE role = 'admin'"));
 
 // "U002", a nickname, or a WhatsApp name -> matching users (any status)
 export const findUsers = async (target) => {

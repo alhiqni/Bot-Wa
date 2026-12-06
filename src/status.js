@@ -63,7 +63,7 @@ const page = `<!doctype html>
 </div>
 <div id="pendingnote" class="note" style="display:none;background:#854d0e;font-size:16px"></div>
 <h2 style="font-size:17px;margin:20px 0 4px">👥 Nomor yang chat ke bot</h2>
-<div id="ownernote" class="note" style="display:none">Akun pemilik (data lama) belum terhubung ke nomor. Chat ke bot dari nomormu, jawab namanya, lalu klik <b>👑 Ini nomorku</b> di baris nomormu.</div>
+<div id="ownernote" class="note" style="display:none">Belum ada admin, atau akun pemilik belum terhubung ke nomor. Chat ke bot dari nomormu, jawab namanya, lalu klik <b>👑 Ini nomorku</b> di baris nomormu. Nomor itu jadi admin.</div>
 <table class="users"><tbody id="users"><tr><td class="muted">Memuat…</td></tr></tbody></table>
 <details><summary class="muted">Log terakhir</summary><pre id="logs"></pre></details>
 <p><button onclick="if(confirm('Restart bot sekarang?'))post('/restart')">🔄 Restart bot</button></p>
