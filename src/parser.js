@@ -4,7 +4,7 @@
 
 // Category keywords for expenses
 const categoryKeywords = {
-  makanan: ['makan', 'minum', 'ngopi', 'sarapan', 'bakso', 'mie', 'sate', 'ayam', 'gorengan', 'martabak', 'roti', 'jus', 'boba', 'gofood', 'grabfood', 'kopi', 'teh', 'nasi', 'lauk', 'snack', 'jajan', 'warung', 'resto', 'restoran', 'kafe', 'coffee', 'mkn'],
+  makanan: ['makan', 'minum', 'ngopi', 'sarapan', 'bakso', 'mie', 'sate', 'ayam', 'gorengan', 'martabak', 'roti', 'jus', 'boba', 'gofood', 'grabfood', 'kopi', 'teh', 'nasi', 'lauk', 'snack', 'jajan', 'warung', 'resto', 'restoran', 'kafe', 'coffee', 'mkn', 'batagor', 'siomay', 'bubur', 'kucingan', 'angkringan', 'pecel', 'soto', 'seblak', 'cilok', 'gado'],
   transport: ['transport', 'bensin', 'parkir', 'tol', 'ojol', 'gojek', 'grab', 'taxi', 'bus', 'kereta', 'angkot', 'metro', 'trans', 'bnsn'],
   belanja: ['belanja', 'beli', 'shop', 'mall', 'pasar', 'supermarket', 'minimarket', 'alfamart', 'indomaret', 'blnja'],
   tagihan: ['listrik', 'air', 'internet', 'wifi', 'pulsa', 'kuota', 'pln', 'pdam', 'telkom', 'indihome', 'tagih', 'bayar', 'tghn'],
@@ -76,34 +76,27 @@ const rekapNLPKeywords = ['rekap dong', 'ringkasan', 'total pengeluaran', 'rekap
 
 // Parse amount from various formats
 export const parseAmount = (text) => {
-  let amountText = text.toLowerCase();
+  // "1.000.000" / "25,000" are thousands separators; "1,5" / "1.5" before jt/rb are decimals
+  const num = (s) => /^\d{1,3}([.,]\d{3})+$/.test(s) ? parseFloat(s.replace(/[.,]/g, '')) : parseFloat(s.replace(',', '.'));
+  const amountText = text.toLowerCase();
 
-  // Handle "rb" or "k" suffix (e.g., "50rb", "50k")
+  // "1jt 200rb", "2 juta 500 ribu"
+  const both = amountText.match(/(\d+(?:[.,]\d+)?)\s*(?:jt|juta)\s*(\d+(?:[.,]\d+)?)\s*(?:rb|k|ribu|rebu|rban)\b/);
+  if (both) return parseFloat(both[1].replace(',', '.')) * 1e6 + parseFloat(both[2].replace(',', '.')) * 1000;
+
+  // "50rb", "50k", "10 rebu"
   const rbMatch = amountText.match(/(\d+(?:[.,]\d+)?)\s*(rb|k|ribu|rebu|rban)\b/);
-  if (rbMatch) {
-    return parseFloat(rbMatch[1].replace(',', '.')) * 1000;
-  }
+  if (rbMatch) return parseFloat(rbMatch[1].replace(',', '.')) * 1000;
 
-  // Handle "jt" suffix (e.g., "1.5jt")
+  // "1.5jt", "1,2 juta"
   const jtMatch = amountText.match(/(\d+(?:[.,]\d+)?)\s*(jt|juta)/);
-  if (jtMatch) {
-    return parseFloat(jtMatch[1].replace(',', '.')) * 1000000;
-  }
+  if (jtMatch) return parseFloat(jtMatch[1].replace(',', '.')) * 1000000;
 
-  // Handle plain numbers with dot separator (e.g., "50.000")
-  const dotMatch = amountText.match(/(\d+(?:\.\d+)+)/);
-  if (dotMatch) {
-    return parseFloat(dotMatch[1].replace(/\./g, ''));
-  }
-
-  // Handle plain numbers (e.g., "50000")
-  const plainMatch = amountText.match(/(\d+)/);
-  if (plainMatch) {
-    return parseFloat(plainMatch[1]);
-  }
-
-  return null;
+  // Plain numbers ("50000", "50.000", "25,000"): the biggest one, so "beli 2 kopi 30000" is 30000
+  const plain = (amountText.match(/\d+(?:[.,]\d+)*/g) || []).map(num).filter(n => !isNaN(n));
+  return plain.length ? Math.max(...plain) : null;
 };
+
 
 // Keyword must start a word: "makanan" matches "makan", but "kursi" doesn't match "rs"
 const startsWord = (text, keyword) => new RegExp(`(^|[^a-z])${keyword}`).test(text);
@@ -138,27 +131,102 @@ const detectSumber = (text) => {
   return 'lain';
 };
 
-// Detect pocket from text (using aliases)
+// Edit distance, for pocket typos ("uangmakn" -> "uangmakan")
+const editDistance = (a, b) => {
+  const row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return row[b.length];
+};
+
+const hasWord = (text, word) => new RegExp(`(^|[^a-z0-9])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^a-z0-9])`).test(text);
+
+const squash = (s) => (s || '').toLowerCase().replace(/\s+/g, '');
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Short text -> an existing pocket name, ignoring case/spaces and allowing a small typo; null if nothing is close
+export const matchPocket = (word, knownPockets = []) => {
+  const w = squash(word);
+  if (w.length < 3) return null;
+  const exact = knownPockets.find(p => squash(p) === w);
+  if (exact) return exact.toLowerCase();
+  const maxTypos = w.length >= 7 ? 2 : w.length >= 4 ? 1 : 0;
+  let best = null, bestDist = maxTypos + 1;
+  for (const p of knownPockets) {
+    const d = editDistance(w, squash(p));
+    if (d < bestDist) { best = p.toLowerCase(); bestDist = d; }
+  }
+  return best;
+};
+
+// Where a known pocket is written in the text, spaces optional ("uang makan" = "uangmakan"), longest name first.
+// atEnd: only a mention that ends the text. Returns { name, index, length } or null.
+const findKnownPocket = (text, knownPockets = [], atEnd = false) => {
+  const lower = text.toLowerCase();
+  for (const pocket of [...knownPockets].sort((a, b) => squash(b).length - squash(a).length)) {
+    const body = squash(pocket).split('').map(escapeRe).join('\\s*');
+    const m = lower.match(new RegExp(`(^|[^a-z0-9])(${body})(?=${atEnd ? '[\\s.!]*$' : '$|[^a-z0-9]'})`));
+    if (m) return { name: pocket.toLowerCase(), index: m.index + m[1].length, length: m[2].length };
+  }
+  return null;
+};
+
+// Detect pocket from text: the user's own pockets first, then common aliases, then a typo of a short phrase
 const detectPocket = (text, knownPockets = []) => {
   const lowerText = text.toLowerCase();
 
-  // Check aliases first
+  const known = findKnownPocket(lowerText, knownPockets);
+  if (known) return known.name;
+
   for (const [pocket, aliases] of Object.entries(pocketAliases)) {
     for (const alias of aliases) {
-      if (lowerText.includes(alias)) {
-        return pocket;
-      }
+      if (hasWord(lowerText, alias)) return pocket;
     }
   }
 
-  // Check known pockets from DB
-  for (const pocket of knownPockets) {
-    if (lowerText.includes(pocket.toLowerCase())) {
-      return pocket.toLowerCase();
-    }
-  }
+  return lowerText.trim().split(/\s+/).length <= 3 ? matchPocket(lowerText, knownPockets) : null;
+};
 
-  return null;
+// Write multi-word pocket mentions as one token ("uang makan" -> "uangmakan") so splitting on words like "makan" can't cut them
+const joinPocketNames = (text, knownPockets = []) => {
+  let out = text;
+  for (const pocket of knownPockets.filter(p => /\s/.test(p.trim())).sort((a, b) => squash(b).length - squash(a).length)) {
+    const body = squash(pocket).split('').map(escapeRe).join('\\s*');
+    out = out.replace(new RegExp(`(^|[^a-z0-9])(${body})(?=$|[^a-z0-9])`, 'gi'), (m, pre) => pre + squash(pocket));
+  }
+  return out;
+};
+
+const AMOUNT_TOKENS = /\d+(?:[.,]\d+)*\s*(?:rb|k|jt|juta|ribu|rebu|rban)?\b/gi;
+
+// "dana darurat 200rb" -> { name: 'dana darurat', amount: 200000 } (pocket names can be several words)
+const nameAndAmount = (rest) => {
+  const words = rest.trim().split(/\s+/).filter(Boolean);
+  const at = words.findLastIndex(w => /\d/.test(w));
+  const nameWords = at >= 0 ? words.slice(0, at) : words;
+  if (!nameWords.length) return null;
+  const amountText = at >= 0 ? words.slice(at).join(' ') : '';
+  return { name: nameWords.join(' ').toLowerCase(), amount: parseAmount(amountText) || 0, hasAmount: at >= 0 };
+};
+
+// The pocket written in a short phrase of a transfer ("dari uang makan", "gopay 50rb"): known pocket, alias, or the words as typed
+const pocketInPhrase = (phrase, knownPockets) => {
+  const cleaned = phrase.replace(AMOUNT_TOKENS, ' ').replace(/\b(dari|pocket|kantong|saldo)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  return detectPocket(cleaned, knownPockets) || cleaned.split(' ')[0];
+};
+
+// Rename: "ganti nama pocket uang makan jadi jajan"
+export const parseRename = (text) => {
+  const m = text.toLowerCase().trim().match(/^(?:ganti nama|ubah nama|rename)\s+(?:pocket\s+|kantong\s+)?(.+?)\s+(?:jadi|menjadi|ke|to)\s+(.+)$/);
+  return m ? { from: m[1].trim(), to: m[2].replace(/\s+/g, ' ').trim() } : null;
 };
 
 // Extract pocket from "dari <pocket>" or "ke <pocket>"
@@ -173,7 +241,7 @@ export const splitCommands = (text) => {
   const lowerText = text.toLowerCase();
 
   // First try explicit separators
-  let commands = text.split(/[;]|,(?!\d)\s*|\b(?:lalu|then|dan)\s+/i).map(s => s.trim()).filter(s => s.length > 0);
+  let commands = text.split(/[;\n]|,(?!\d)\s*|\b(?:lalu|then|dan)\s+/i).map(s => s.trim()).filter(s => s.length > 0);
 
   // If only 1 command after split, try to detect command boundaries
   if (commands.length === 1) {
@@ -351,29 +419,17 @@ const parseSingleCommand = (text, knownPockets = []) => {
   // Setup pocket: "setup pocket cash 500000"
   for (const kw of setupKeywords) {
     if (lowerText.startsWith(kw)) {
-      const rest = text.slice(kw.length).trim();
-      const parts = rest.split(/\s+/);
-      if (parts.length >= 2) {
-        return {
-          type: 'setup_pocket',
-          name: parts[0].toLowerCase(),
-          balance: parseAmount(parts[1]) || 0
-        };
-      }
+      const parsed = nameAndAmount(text.slice(kw.length));
+      if (parsed) return { type: 'setup_pocket', name: parsed.name, balance: parsed.amount };
     }
   }
 
   // Adjustment: "koreksi saldo cash 480000"
   for (const kw of ['koreksi saldo', 'edit saldo', 'atur saldo', 'set saldo']) {
     if (lowerText.startsWith(kw)) {
-      const rest = text.slice(kw.length).trim();
-      const parts = rest.split(/\s+/);
-      if (parts.length >= 2) {
-        return {
-          type: 'adjustment',
-          pocket: parts[0].toLowerCase(),
-          amount: parseAmount(parts[1]) || 0
-        };
+      const parsed = nameAndAmount(text.slice(kw.length));
+      if (parsed?.hasAmount) {
+        return { type: 'adjustment', pocket: matchPocket(parsed.name, knownPockets) || parsed.name, amount: parsed.amount };
       }
     }
   }
@@ -384,24 +440,16 @@ const parseSingleCommand = (text, knownPockets = []) => {
       let fromPocket = null;
       let toPocket = null;
 
-      // Try "dari X ke Y" pattern
-      const dariKeMatch = lowerText.match(/dari\s+(\w+)\s+ke\s+(\w+)/);
-      if (dariKeMatch) {
-        fromPocket = dariKeMatch[1];
-        toPocket = dariKeMatch[2];
-      } else {
-        // Try "X ke Y" pattern (after transfer keyword)
-        const afterTransfer = lowerText.split(kw)[1] || '';
-        const keMatch = afterTransfer.match(/(\w+)\s+ke\s+(\w+)/);
-        if (keMatch) {
-          fromPocket = keMatch[1];
-          toPocket = keMatch[2];
-        }
+      // "<kw> [uang] [dari] X ke Y [jumlah]", pocket names may be several words
+      const afterTransfer = lowerText.slice(lowerText.indexOf(kw) + kw.length);
+      const ke = afterTransfer.match(/\s+ke\s+/);
+      if (ke) {
+        let left = afterTransfer.slice(0, ke.index);
+        if (/\bdari\b/.test(left)) left = left.slice(left.lastIndexOf('dari') + 4);
+        else left = left.replace(/^\s*uang\b/, '');
+        fromPocket = pocketInPhrase(left, knownPockets);
+        toPocket = pocketInPhrase(afterTransfer.slice(ke.index + ke[0].length), knownPockets);
       }
-
-      // Resolve pocket names
-      fromPocket = detectPocket(fromPocket || '', knownPockets) || fromPocket;
-      toPocket = detectPocket(toPocket || '', knownPockets) || toPocket;
 
       if (fromPocket && toPocket) {
         return {
@@ -444,26 +492,46 @@ const parseSingleCommand = (text, knownPockets = []) => {
   // Expense: "makan 23k dari cash" or "beli kopi 25rb cash".
   // A bare number under 100 ("25 rebu" typos, "2 gelas") is more likely a misread than a price.
   if (amount && amount >= 100) {
-    // Check for "dari/pake/via <pocket>" or pocket at end
-    const dariMatch = lowerText.match(/(?:dari|pake|pakai|via)\s+(\w+)/);
-    let pocket = dariMatch ? detectPocket(dariMatch[1], knownPockets) : null;
-
-    // If no "dari", check last word as pocket
-    let pocketWord = null;
-    if (!pocket) {
-      const words = text.trim().split(/\s+/);
-      const lastWord = words[words.length - 1].toLowerCase();
-      pocket = detectPocket(lastWord, knownPockets);
-      if (pocket) pocketWord = words[words.length - 1];
+    // "dari/pake/via [pocket] <pocket>" (pocket names may be several words), else a pocket that ends the text
+    let pocket = null;
+    let span = null; // part of the text that names the pocket, cut from the note
+    const via = lowerText.match(/(?:^|\s)(?:dari|pake|pakai|via)\s+(?:pocket\s+|kantong\s+)?/);
+    if (via) {
+      const start = via.index + via[0].length;
+      const rest = lowerText.slice(start);
+      const known = findKnownPocket(rest, knownPockets);
+      const phrase = rest.replace(AMOUNT_TOKENS, ' ').trim();
+      const typo = phrase && phrase.split(/\s+/).length <= 3 ? matchPocket(phrase, knownPockets) : null;
+      if (known && known.index === 0) {
+        pocket = known.name;
+        span = [via.index, start + known.length];
+      } else if (typo) {
+        pocket = typo;
+        span = [via.index, start + rest.indexOf(phrase) + phrase.length];
+      } else {
+        const word = rest.match(/^\w+/);
+        pocket = word ? detectPocket(word[0], knownPockets) : null;
+        span = [via.index, start + (word ? word[0].length : 0)];
+      }
+    }
+    if (!pocket && !span) {
+      const known = findKnownPocket(lowerText, knownPockets, true);
+      if (known) {
+        pocket = known.name;
+        span = [known.index, known.index + known.length];
+      } else {
+        const last = lowerText.match(/(\w+)[\s.!]*$/);
+        pocket = last ? detectPocket(last[1], knownPockets) : null;
+        if (pocket) span = [last.index, lowerText.length];
+      }
     }
 
-    // Description: remove amount and pocket references
-    let note = text
+    // Description: remove pocket and amount
+    let note = (span ? text.slice(0, span[0]) + ' ' + text.slice(span[1]) : text)
       .replace(/(\d+(?:[.,]\d+)?)\s*(rb|k|jt|juta|ribu|rebu|rban)\b/gi, '')
       .replace(/(\d+(?:\.\d+)+)/g, '')
       .replace(/(\d+)/g, '')
-      .replace(/(dari|pake|pakai|via)\s+\w+/gi, '')
-      .replace(pocketWord ? new RegExp(`\\s${pocketWord}\\s*$`, 'i') : /$^/, '')
+      .replace(/^(aku|saya|gue|gw)?\s*(habis|abis|barusan|tadi|lalu|terus|trus|terus)\s+/i, '')
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -493,19 +561,15 @@ export const parseMessage = (text, knownPockets = []) => {
     return null;
   }
 
+  text = joinPocketNames(text, knownPockets);
   const lowerText = text.toLowerCase().trim();
 
   // Check adjustment FIRST (before skipCommands)
   for (const kw of ['koreksi saldo', 'edit saldo', 'atur saldo', 'set saldo']) {
     if (lowerText.startsWith(kw)) {
-      const rest = text.slice(kw.length).trim();
-      const parts = rest.split(/\s+/);
-      if (parts.length >= 2) {
-        return {
-          type: 'adjustment',
-          pocket: parts[0].toLowerCase(),
-          amount: parseAmount(parts[1]) || 0
-        };
+      const parsed = nameAndAmount(text.slice(kw.length));
+      if (parsed?.hasAmount) {
+        return { type: 'adjustment', pocket: matchPocket(parsed.name, knownPockets) || parsed.name, amount: parsed.amount };
       }
     }
   }
@@ -529,6 +593,12 @@ export const parseMessage = (text, knownPockets = []) => {
       }
     }
     if (actions.length === 0) return parseSingleCommand(text, knownPockets);
+    // A last line without an amount ("semua dari pocket uangmakan") names the pocket for every item
+    if (carry && !parseAmount(carry)) {
+      const via = carry.toLowerCase().match(/(?:dari|pake|pakai|via)\s+(?:pocket\s+|kantong\s+)?(.+)$/);
+      const pocket = detectPocket(via ? via[1] : carry, knownPockets);
+      if (pocket) actions.forEach(a => { if (['expense', 'income'].includes(a.type)) a.pocket = pocket; });
+    }
     return actions.length === 1 ? actions[0] : actions;
   }
 
@@ -542,24 +612,25 @@ export const parseCommand = (text) => {
 
   if (helpKeywords.some(k => lowerText === k)) return { command: 'help' };
   if (['undo', 'urungkan', 'salah', 'eh salah'].includes(lowerText)) return { command: 'undo' };
+  // Only messages that are wholly a command count: "hari ini makan 20rb" or "saldo gopay tinggal 40rb" are not
   if (lowerText === 'budget' || lowerText.startsWith('budget ') || lowerText.startsWith('anggaran')) {
-    return { command: 'budget', args: lowerText.replace(/^(budget|anggaran)/, '').trim() };
+    const args = lowerText.replace(/^(budget|anggaran)/, '').trim();
+    if (!args || args.startsWith('hapus') || /\d/.test(args)) return { command: 'budget', args };
+    return null;
   }
-  if (lowerText.startsWith('rekap')) return { command: 'rekap', args: lowerText.replace('rekap', '').trim() };
-  if (lowerText.startsWith('hari') || lowerText === 'today') return { command: 'today' };
+  if (/^rekap(\s|$)/.test(lowerText)) return { command: 'rekap', args: lowerText.replace('rekap', '').trim() };
+  if (['hari', 'hari ini', 'today', 'hari ini apa aja'].includes(lowerText)) return { command: 'today' };
   if (cekSaldoKeywords.some(k => lowerText === k || lowerText.startsWith(k + ' '))) {
-    const pocket = lowerText.replace(/cek saldo|saldo|lihat saldo|balance/gi, '').trim();
+    const pocket = lowerText.replace(/cek saldo|lihat saldo|saldo|balance/gi, '').replace(/[?!.]/g, '').replace(/\b(dong|brp|berapa|ku|ya|aja|sekarang)\b/g, '').replace(/\s+/g, ' ').trim();
+    if (/\d/.test(pocket) || pocket.split(' ').length > 3) return null;
     return { command: 'cek_saldo', pocket: pocket || null };
   }
-  const isAdjustment = adjustmentKeywords.some(k => k.includes('saldo') && lowerText.startsWith(k));
-  if (!isAdjustment && koreksiKeywords.some(k => lowerText === k || lowerText.startsWith(k + ' '))) {
+  if (koreksiKeywords.some(k => lowerText === k || new RegExp(`^${k} \\d+$`).test(lowerText))) {
     return { command: 'koreksi', args: lowerText.replace(/koreksi|edit|ubah|perbaiki/gi, '').trim() };
   }
   if (lowerText === 'hapus' || lowerText === 'delete') return { command: 'hapus', id: null };
-  if (hapusKeywords.some(k => lowerText.startsWith(k + ' '))) {
-    const id = lowerText.replace(/hapus|delete|remove|batalkan/gi, '').trim();
-    return { command: 'hapus', id: parseInt(id) || null };
-  }
+  const del = lowerText.match(/^(?:hapus|delete|remove|batalkan)\s+#?(\d+)$/);
+  if (del) return { command: 'hapus', id: parseInt(del[1]) };
 
   return null;
 };

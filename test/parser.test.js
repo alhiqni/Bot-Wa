@@ -100,6 +100,44 @@ for (const tc of testCases) {
   }
 }
 
+// Free-form multi-line chat with one pocket for everything, plus a typo'd pocket
+const freeForm = [
+  ['Aku habis makan batagor 10k\nBelu makan kucingan 30k\nLalu sarapan bubur ayam 10k\nSemua dari pocket uangmakan', [10000, 30000, 10000], 'uangmakan'],
+  ['bakso 15k dari uangmakn', [15000], 'uangmakan']
+];
+// Multi-word pocket names: with or without spaces, typo'd, at the end, after "dari pocket", and as the shared last line
+const multiWord = ['uang makan', 'dana senang senang', 'uang dana darurat', 'cash'];
+const multiCases = [
+  ['kopi 10k dari uang makan', [10000], 'uang makan'],
+  ['kopi 10k dari uangmakan', [10000], 'uang makan'],
+  ['kopi 10k uang makan', [10000], 'uang makan'],
+  ['bakso 15k dari uang mkan', [15000], 'uang makan'],
+  ['nonton 50rb dari pocket dana senang senang', [50000], 'dana senang senang'],
+  ['batagor 10k\nkucingan 30k\nsemua dari pocket uang makan', [10000, 30000], 'uang makan']
+];
+for (const [input, amounts, pocket] of multiCases) {
+  const out = [parseMessage(input, multiWord)].flat();
+  const ok = out.length === amounts.length && out.every((a, i) => a.type === 'expense' && a.amount === amounts[i] && a.pocket === pocket);
+  console.log(`${ok ? '✅' : '❌'} ${input.replace(/\n/g, ' | ')}`);
+  if (ok) passed++; else { failed++; console.log('   Actual:  ', JSON.stringify(out)); }
+}
+for (const [input, expected] of [
+  ['transfer dari uang dana darurat ke uang makan 100rb', { type: 'transfer', fromPocket: 'uang dana darurat', toPocket: 'uang makan', amount: 100000 }],
+  ['setup pocket dana liburan 1jt', { type: 'setup_pocket', name: 'dana liburan', balance: 1000000 }],
+  ['koreksi saldo uang makan 480rb', { type: 'adjustment', pocket: 'uang makan', amount: 480000 }]
+]) {
+  const out = parseMessage(input, multiWord);
+  const ok = Object.entries(expected).every(([k, v]) => out?.[k] === v);
+  console.log(`${ok ? '✅' : '❌'} ${input}`);
+  if (ok) passed++; else { failed++; console.log('   Actual:  ', JSON.stringify(out)); }
+}
+for (const [input, amounts, pocket] of freeForm) {
+  const out = [parseMessage(input, [...mockPockets, 'uangmakan'])].flat();
+  const ok = out.length === amounts.length && out.every((a, i) => a.type === 'expense' && a.amount === amounts[i] && a.pocket === pocket);
+  console.log(`${ok ? '✅' : '❌'} ${input.replace(/\n/g, ' | ')}`);
+  if (ok) passed++; else { failed++; console.log('   Actual:  ', JSON.stringify(out)); }
+}
+
 console.log('\n' + '='.repeat(50));
 console.log(`📊 RESULT: ${passed} passed, ${failed} failed`);
 console.log(failed === 0 ? '🎉 ALL TESTS PASSED!' : '⚠️ SOME TESTS FAILED');

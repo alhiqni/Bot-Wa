@@ -1,10 +1,13 @@
-import { initDb, createPocket, getPocketByName, getAllPockets, updatePocketBalance, addExpense, addIncome, addTransfer, addAdjustment, getMonthlySummary, getTodaySummary, getRecentTransactions, deleteTransaction, exportTransactions } from '../src/database.js';
+import { initDb, createPocket, getPocketByName, getAllPockets, updatePocketBalance, addExpense, addIncome, addTransfer, addAdjustment, getMonthlySummary, getTodaySummary, getRecentTransactions, deleteTransaction, exportTransactions, asUser, createUser } from '../src/database.js';
 import dayjs from 'dayjs';
 
 console.log('🧪 TESTING DATABASE\n');
 console.log('='.repeat(50));
 
 await initDb();
+// Every query belongs to a user (accounts per WhatsApp number)
+const testUser = await createUser(`test-${Date.now()}@s.whatsapp.net`, 'Tes', null);
+await asUser(testUser.id, async () => {
 
 // Clean start - delete all
 await createPocket('test_cleanup', 0);
@@ -104,3 +107,4 @@ console.log(`✅ Exported ${exported.length} transactions`);
 
 console.log('\n' + '='.repeat(50));
 console.log('🎉 ALL DATABASE TESTS COMPLETED!');
+});
