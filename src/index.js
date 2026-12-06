@@ -287,13 +287,9 @@ const handleConfirmation = async (sock, from, userId, body, session) => {
 
   // Handle "create pocket + confirm" steps (when user says "ya 500000")
   if (session.step === 'create_pocket_expense' || session.step === 'create_pocket_income') {
-    const match = text.match(/^ya\s+(\d+(?:\.\d+)?)\s*(rb|k|jt)?$/i);
-    if (match) {
-      const num = parseFloat(match[1]);
-      const unit = match[2] || '';
-      let amount = num;
-      if (unit === 'rb' || unit === 'k') amount *= 1000;
-      if (unit === 'jt') amount *= 1000000;
+    const match = text.match(/^(?:ya|iya|ok|oke)\s+(.*\d.*)$/i);
+    const amount = match ? parseAmount(match[1]) : null;
+    if (amount !== null) {
 
       const { action, data } = session;
       const pocket = await createPocket(data.pocket, amount);
@@ -848,8 +844,14 @@ const handleCommand = async (sock, from, command, session) => {
 };
 
 // Handle pocket selection (when user didn't specify pocket in initial message)
-const handlePocketSelection = async (sock, from, userId, body, session) => {
+const handlePocketSelection = async (sock, from, userId, body, session, msg) => {
   const text = body.toLowerCase().trim();
+  // "bensin 20rb" while we asked for a pocket is a new transaction, not a pocket name
+  if (/\d/.test(text) && parseAmount(text)) {
+    clearSession(userId);
+    await sock.sendMessage(from, { text: `🙏 Oke, yang *${session.data.note}* aku lewati dulu ya (pocketnya belum dijawab). Sekarang aku catat yang baru.` });
+    return handleIncomingMessage(sock, msg, body);
+  }
   const pockets = await getAllPockets();
   const typed = matchPocket(text, pockets.map(p => p.name)) || text;
   const pocket = pockets.find(p => p.name === typed);
@@ -1052,7 +1054,7 @@ const handleIncomingMessage = async (sock, msg, body) => {
 
   // Handle pocket selection
   if (session.step === 'ask_pocket') {
-    await handlePocketSelection(sock, from, userId, body, session);
+    await handlePocketSelection(sock, from, userId, body, session, msg);
     return;
   }
 
@@ -1093,6 +1095,8 @@ const handleIncomingMessage = async (sock, msg, body) => {
   } else if (ai?.reply) {
     await sock.sendMessage(from, { text: ai.reply });
     return;
+  } else if (ai) {
+    // Gemini read it and found no transaction ("harga cabe 80rb sekilo"): trust that, the regex would only guess
   } else {
     parsed = parseMessage(body, pocketNames);
   }
@@ -1566,8 +1570,18 @@ const findChatUser = async (sock, msg) => {
   return { user, phone };
 };
 
+// One message per chat at a time, in arrival order: "bakso 15rb" then "cash" must not race or swap
+const chatQueues = new Map();
+const safeHandle = (sock, msg, work) => {
+  const jid = msg.key.remoteJid;
+  const next = (chatQueues.get(jid) || Promise.resolve()).then(() => handleOne(sock, msg, work));
+  chatQueues.set(jid, next);
+  next.finally(() => { if (chatQueues.get(jid) === next) chatQueues.delete(jid); });
+  return next;
+};
+
 // Account check, then (active users only) read receipt, typing, status page counters and one shared error reply
-const safeHandle = async (sock, msg, work) => {
+const handleOne = async (sock, msg, work) => {
   const jid = msg.key.remoteJid;
   if (!isPrivateChat(jid)) return;
   let user = null;
@@ -1822,18 +1836,15 @@ const sendWeeklyReportTo = async (sock, from, target, mine, session) => {
   const digits = target.replace(/[^\d]/g, '');
   if (digits.length >= 9 && /^[\d\s+\-()]+$/.test(target)) {
     const phone = digits.replace(/^0/, '62');
-    user = (await getUsers()).find(u => u.phone === phone) || null;
-    if (user) jid = user.jid;
-    else if (mine) {
-      const [found] = await sock.onWhatsApp(phone).catch(() => []);
-      jid = found?.exists ? found.jid : null;
-    }
+    // Only numbers already served by the bot: it never starts a chat with a stranger (anti-ban)
+    user = (await getUsers()).find(u => u.phone === phone && u.status === 'active') || null;
+    jid = user?.jid || null;
     if (!jid) {
-      await sock.sendMessage(from, { text: mine ? `❓ Nomor ${target} nggak ketemu di WhatsApp. Cek lagi nomornya ya.` : `❓ Nomor ${target} belum terdaftar di bot.` });
+      await sock.sendMessage(from, { text: `❓ Nomor ${target} belum aktif di bot, jadi aku nggak bisa kirim ke sana. Rekap cuma bisa dikirim ke sesama pengguna bot.` });
       return;
     }
   } else {
-    const found = (await findUsers(target)).filter(u => u.jid);
+    const found = (await findUsers(target)).filter(u => u.jid && u.status === 'active');
     if (found.length !== 1) {
       await sock.sendMessage(from, {
         text: found.length
@@ -1917,7 +1928,7 @@ status.onUserAction = async (id, action) => {
 // First message after the admin's greeting is the nickname
 const askNickname = async (sock, user, text) => {
   const name = text.replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim();
-  if (!name || name.length > 30 || name.split(' ').length > 4) {
+  if (!name || name.length > 30 || name.split(' ').length > 4 || /\d/.test(name)) {
     await sock.sendMessage(user.jid, { text: '🙂 Tulis nama panggilanmu aja ya (maksimal 4 kata), misal *Daka*.' });
     return;
   }

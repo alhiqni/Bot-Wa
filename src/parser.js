@@ -76,34 +76,27 @@ const rekapNLPKeywords = ['rekap dong', 'ringkasan', 'total pengeluaran', 'rekap
 
 // Parse amount from various formats
 export const parseAmount = (text) => {
-  let amountText = text.toLowerCase();
+  // "1.000.000" / "25,000" are thousands separators; "1,5" / "1.5" before jt/rb are decimals
+  const num = (s) => /^\d{1,3}([.,]\d{3})+$/.test(s) ? parseFloat(s.replace(/[.,]/g, '')) : parseFloat(s.replace(',', '.'));
+  const amountText = text.toLowerCase();
 
-  // Handle "rb" or "k" suffix (e.g., "50rb", "50k")
+  // "1jt 200rb", "2 juta 500 ribu"
+  const both = amountText.match(/(\d+(?:[.,]\d+)?)\s*(?:jt|juta)\s*(\d+(?:[.,]\d+)?)\s*(?:rb|k|ribu|rebu|rban)\b/);
+  if (both) return parseFloat(both[1].replace(',', '.')) * 1e6 + parseFloat(both[2].replace(',', '.')) * 1000;
+
+  // "50rb", "50k", "10 rebu"
   const rbMatch = amountText.match(/(\d+(?:[.,]\d+)?)\s*(rb|k|ribu|rebu|rban)\b/);
-  if (rbMatch) {
-    return parseFloat(rbMatch[1].replace(',', '.')) * 1000;
-  }
+  if (rbMatch) return parseFloat(rbMatch[1].replace(',', '.')) * 1000;
 
-  // Handle "jt" suffix (e.g., "1.5jt")
+  // "1.5jt", "1,2 juta"
   const jtMatch = amountText.match(/(\d+(?:[.,]\d+)?)\s*(jt|juta)/);
-  if (jtMatch) {
-    return parseFloat(jtMatch[1].replace(',', '.')) * 1000000;
-  }
+  if (jtMatch) return parseFloat(jtMatch[1].replace(',', '.')) * 1000000;
 
-  // Handle plain numbers with dot separator (e.g., "50.000")
-  const dotMatch = amountText.match(/(\d+(?:\.\d+)+)/);
-  if (dotMatch) {
-    return parseFloat(dotMatch[1].replace(/\./g, ''));
-  }
-
-  // Handle plain numbers (e.g., "50000")
-  const plainMatch = amountText.match(/(\d+)/);
-  if (plainMatch) {
-    return parseFloat(plainMatch[1]);
-  }
-
-  return null;
+  // Plain numbers ("50000", "50.000", "25,000"): the biggest one, so "beli 2 kopi 30000" is 30000
+  const plain = (amountText.match(/\d+(?:[.,]\d+)*/g) || []).map(num).filter(n => !isNaN(n));
+  return plain.length ? Math.max(...plain) : null;
 };
+
 
 // Keyword must start a word: "makanan" matches "makan", but "kursi" doesn't match "rs"
 const startsWord = (text, keyword) => new RegExp(`(^|[^a-z])${keyword}`).test(text);
@@ -619,24 +612,25 @@ export const parseCommand = (text) => {
 
   if (helpKeywords.some(k => lowerText === k)) return { command: 'help' };
   if (['undo', 'urungkan', 'salah', 'eh salah'].includes(lowerText)) return { command: 'undo' };
+  // Only messages that are wholly a command count: "hari ini makan 20rb" or "saldo gopay tinggal 40rb" are not
   if (lowerText === 'budget' || lowerText.startsWith('budget ') || lowerText.startsWith('anggaran')) {
-    return { command: 'budget', args: lowerText.replace(/^(budget|anggaran)/, '').trim() };
+    const args = lowerText.replace(/^(budget|anggaran)/, '').trim();
+    if (!args || args.startsWith('hapus') || /\d/.test(args)) return { command: 'budget', args };
+    return null;
   }
-  if (lowerText.startsWith('rekap')) return { command: 'rekap', args: lowerText.replace('rekap', '').trim() };
-  if (lowerText.startsWith('hari') || lowerText === 'today') return { command: 'today' };
+  if (/^rekap(\s|$)/.test(lowerText)) return { command: 'rekap', args: lowerText.replace('rekap', '').trim() };
+  if (['hari', 'hari ini', 'today', 'hari ini apa aja'].includes(lowerText)) return { command: 'today' };
   if (cekSaldoKeywords.some(k => lowerText === k || lowerText.startsWith(k + ' '))) {
-    const pocket = lowerText.replace(/cek saldo|saldo|lihat saldo|balance/gi, '').trim();
+    const pocket = lowerText.replace(/cek saldo|lihat saldo|saldo|balance/gi, '').replace(/[?!.]/g, '').replace(/\b(dong|brp|berapa|ku|ya|aja|sekarang)\b/g, '').replace(/\s+/g, ' ').trim();
+    if (/\d/.test(pocket) || pocket.split(' ').length > 3) return null;
     return { command: 'cek_saldo', pocket: pocket || null };
   }
-  const isAdjustment = adjustmentKeywords.some(k => k.includes('saldo') && lowerText.startsWith(k));
-  if (!isAdjustment && koreksiKeywords.some(k => lowerText === k || lowerText.startsWith(k + ' '))) {
+  if (koreksiKeywords.some(k => lowerText === k || new RegExp(`^${k} \\d+$`).test(lowerText))) {
     return { command: 'koreksi', args: lowerText.replace(/koreksi|edit|ubah|perbaiki/gi, '').trim() };
   }
   if (lowerText === 'hapus' || lowerText === 'delete') return { command: 'hapus', id: null };
-  if (hapusKeywords.some(k => lowerText.startsWith(k + ' '))) {
-    const id = lowerText.replace(/hapus|delete|remove|batalkan/gi, '').trim();
-    return { command: 'hapus', id: parseInt(id) || null };
-  }
+  const del = lowerText.match(/^(?:hapus|delete|remove|batalkan)\s+#?(\d+)$/);
+  if (del) return { command: 'hapus', id: parseInt(del[1]) };
 
   return null;
 };

@@ -84,7 +84,12 @@ check('rekap ke nama: 1 pesan ke DAKA, berisi laporan', sent.filter(([j]) => j =
 check('rekap ke nama: pengirim dapat konfirmasi', sent.some(([j, t]) => j === '1@s.whatsapp.net' && /udah aku kirim ke daka/i.test(t)));
 sent.length = 0;
 await say('kirim rekapku ke 0812-3456-789');
-check('rekap ke nomor: 0812 jadi 62812', sent.filter(([j]) => j === '628123456789@s.whatsapp.net').length === 1);
+check('rekap ke nomor asing: ditolak, bot tidak memulai chat dengan orang asing (anti-ban)', sent.every(([j]) => j === '1@s.whatsapp.net') && /belum aktif di bot/.test(sent.at(-1)[1]));
+sent.length = 0;
+const rina = await db.createUser('628123456789@s.whatsapp.net', 'Rina', '628123456789');
+await db.setUserName(rina.id, 'Rina'); await db.setUserStatus(rina.id, 'active');
+await say('kirim rekapku ke 0812-3456-789');
+check('rekap ke nomor pengguna aktif: 0812 jadi 62812', sent.filter(([j]) => j === '628123456789@s.whatsapp.net').length === 1);
 sent.length = 0;
 await say('kirim rekap mingguan ke budi');
 check('nama tak dikenal: tidak kirim apa pun ke orang lain', sent.every(([j]) => j === '1@s.whatsapp.net'));

@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import { matchPocket } from './parser.js';
+import { matchPocket, parseAmount } from './parser.js';
 import { messageDay } from './database.js';
 
 // Google Gemini helper (free tier API key from https://aistudio.google.com/apikey).
@@ -98,7 +98,11 @@ Pesan: ${text}` }]);
     const p = String(name || '').toLowerCase().trim();
     return p ? matchPocket(p, pocketNames) || p.replace(/\s+/g, ' ') : null;
   };
-  const money = (n) => Math.round(Number(n));
+  // Gemini sometimes writes "25.000" or "25rb" as text; anything over 100 miliar is a misread
+  const money = (n) => {
+    const v = Math.round(typeof n === 'string' ? parseAmount(n) ?? NaN : Number(n));
+    return v > 0 && v <= 1e11 ? v : NaN;
+  };
   const actions = [];
   for (const a of out.actions) {
     const amount = money(a?.amount);

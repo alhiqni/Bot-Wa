@@ -8,12 +8,16 @@ import {
   addIncome,
   getMonthlySummary,
   getTodaySummary
+  , asUser, createUser
 } from '../src/database.js';
 
 console.log('🧪 TESTING SCENARIOS\n');
 console.log('='.repeat(60));
 
 await initDb();
+// Every query belongs to a user (accounts per WhatsApp number)
+const testUser = await createUser(`test-${Date.now()}@s.whatsapp.net`, 'Tes', null);
+await asUser(testUser.id, async () => {
 
 // Clean test DB
 await createPocket('test_cleanup', 0);
@@ -102,3 +106,4 @@ for (const input of randomInputs) {
 
 console.log('\n' + '='.repeat(60));
 console.log('✅ SCENARIO TESTS COMPLETED');
+});
